@@ -7,17 +7,19 @@ conventions the codebase holds itself to.
 
 | Path | Contents |
 |---|---|
-| `docker-compose.yml` | The backend stack: gateway, tools, LiteLLM. Composed by profiles |
-| `docker-compose.vllm.yml` | What a GPU node serves: every vLLM model, transcription included, and gpu-exporter |
-| `docker-compose.vllm-omni.yml` | Self-hosted image models (vllm-omni) on a GPU node, started by hand |
+| `docker-compose.yml` | Gateway, LiteLLM, database, metrics-shim, portal |
+| `docker-compose.gpu-exporter.yml` | Hardware metrics on a GPU node |
+| `kloudllm/` | Catalogue, `nodes.yaml`, dry-run, rendering, apply |
+| `nodes.example.yaml` | Template for the untracked `nodes.yaml` |
 | `docs/` | Operator documentation |
-| `scheduler/` | Python package that decides which model runs on which node |
-| `scripts/` | Setup, config generation, node installation, day-2 operations |
-| `services/` | One directory per service: Dockerfile, source, config templates |
+| `scripts/` | Setup, node preparation, config generation, key management |
+| `services/` | One directory per service: Dockerfile, source, config |
+| `portal/` | The users' read-only portal (FastAPI) |
 | `.github/workflows/` | CI and Docker Hub publishing |
 
-Nothing outside `scripts/` and `scheduler/applier.py` writes to `.env`, and
-nothing outside `scripts/gen-*-config.sh` writes generated service configs.
+Nothing outside `scripts/` and `kloudllm/__main__.py` (`endpoints --write-env`)
+writes to `.env`, and nothing outside `scripts/gen-litellm-config.sh` writes
+the generated LiteLLM config.
 
 ## Development setup
 
@@ -25,11 +27,14 @@ No GPU is needed for most of this repository.
 
 ```bash
 ./scripts/gen-env.sh                  # .env with generated secrets
-python3 -m pip install pyyaml pytest ruff
+python3 -m pip install pyyaml pytest ruff \
+  -r services/metrics-shim/requirements.txt -r portal/requirements.txt
+export KLOUDLLM_NODES_FILE=nodes.example.yaml
+python3 -m kloudllm check --offline
 ```
 
-Without an `OPENROUTER_API_KEY` or a reachable vLLM node, `setup.sh` stops
-early by design (`step_env_validate`).
+Without an `OPENROUTER_API_KEY` or a GPU node, `setup.sh` stops early by
+design (`step_env_validate`).
 
 ## Running the checks
 
@@ -37,28 +42,39 @@ CI runs exactly these. Run them before opening a pull request:
 
 ```bash
 bash -n scripts/*.sh
-shellcheck -S warning -e SC1091 scripts/*.sh          # settings in .shellcheckrc
-ruff check scheduler services                         # rules in pyproject.toml
-pytest scheduler/tests services/litellm/tests services/crawl4ai-shim/tests services/search-shim/tests \
-  services/gpu-exporter/tests services/ocr-shim/tests services/imagegen-shim/tests services/metrics-shim/tests \
-  services/index-shim/tests services/whisper-shim/tests \
-  services/gateway/tests -q
+shellcheck -S warning -e SC1091 scripts/*.sh     # see .shellcheckrc
+ruff check kloudllm services portal              # see pyproject.toml
+pytest -q kloudllm/tests services/litellm/tests \
+  services/gpu-exporter/tests services/metrics-shim/tests \
+  services/gateway/tests portal/tests
 docker compose -f docker-compose.yml config --quiet
-docker compose -f docker-compose.vllm.yml config --quiet
-docker compose -f docker-compose.vllm-omni.yml config --quiet
+docker compose -f docker-compose.gpu-exporter.yml config --quiet
+
+export KLOUDLLM_NODES_FILE=nodes.example.yaml
+for id in $(python3 -m kloudllm list | cut -f1); do
+  python3 -m kloudllm render --node "$id" --offline > "/tmp/node-$id.yml"
+  docker compose -f "/tmp/node-$id.yml" config --quiet
+done
 ```
 
-No shellcheck installed?
-`docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:stable -S warning -e SC1091 scripts/*.sh`.
+Without a local shellcheck:
+
+```bash
+docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:stable \
+  -S warning -e SC1091 scripts/*.sh
+```
 
 CI additionally verifies the pinned LiteLLM image redacts spend logs
 (`services/litellm/tests/verify_spend_log_redaction.py`), checks that the
 image list agrees across the compose files, `build-push-images.sh` and the
 publish workflow, and checks every relative link and anchor in `*.md`.
 
-The tests need no GPU, no network and no Docker: they exercise the memory
-arithmetic, the placement policy, the LiteLLM config generation and the shims'
-guards against synthetic inputs.
+The tests need no GPU and no Docker: they exercise the memory arithmetic, the
+`nodes.yaml` validation and rendering, the LiteLLM config generation, the
+concurrency gate, the gateway routes, the portal and `manage.sh` against
+synthetic inputs and a fake `curl`.
+`render --offline` reads each model's `config.json` from the local cache or the
+Hub.
 
 ## Conventions
 
@@ -79,7 +95,7 @@ and update `docs/models.md` in the same commit.
 **Shell scripts are the operator interface.** They run under
 `set -euo pipefail`, print progress through the `hdr`/`info`/`ok`/`warn`/`err`
 helpers in `scripts/lib.sh`, and send diagnostics to stderr so that command
-substitution stays clean. A script invoked with no arguments prints its usage.
+substitution stays clean. Every script prints its usage with `--help`.
 
 **Documentation is part of the change.** A flag, environment variable or
 default that moves without its documentation moving is an incomplete change.
@@ -88,27 +104,26 @@ concrete command over the general principle.
 
 ## Publishing images
 
-`.github/workflows/publish-images.yml` owns the ten `boanlab/kloudchat-*`
-images: `crawl4ai-shim`, `search-shim`, `whisper-shim`, `imagegen-shim`,
-`metrics-shim`, `code-interpreter`, `deep-research`, `index-shim`, `ocr-shim`,
-`gpu-exporter`. The vLLM image (`services/vllm`) is built on each GPU node by
-`install-vllm.sh` and never pushed.
+`.github/workflows/publish-images.yml` owns the `boanlab/kloudllm-*` images:
+`metrics-shim`, `gpu-exporter` and `portal`. The vLLM image (`services/vllm`)
+is built on each GPU node by `node.sh install` and never pushed.
 
 | Trigger | Builds | Tags |
 |---|---|---|
-| Push to `main` | Only images whose `services/<name>/` directory changed | `latest` |
+| Push to `main` | Images whose directory changed | `latest` |
 | Tag `v*` | All of them | `v1.2.3`, `1.2.3`, `1.2`, `latest` |
-| Manual run | All, or one chosen image | The tag you type, plus `latest` |
+| Manual run | All, or one chosen image | The typed tag, `latest` |
 
-A change outside `services/` publishes nothing. Adding an image means one
+A change elsewhere publishes nothing. Adding an image means one
 entry in the `catalogue` in the `select` job, one in the manual dropdown, one
 in `BUILD_TABLE` in `scripts/build-push-images.sh`, and the compose `image:`;
-CI fails when the four disagree.
+CI fails when the four disagree. An image's directory is
+`services/<name>/`, or `portal/` for the portal.
 
 ## Commit and pull request style
 
-One short subject saying what the change does (the history writes them in
-Korean), then a body explaining the reasoning when it is not obvious. Dependency
+One short subject, in Korean, saying what the change does, then a body
+explaining the reasoning when it is not obvious. Dependency
 bumps use the `deps:` prefix and workflow bumps `ci:`.
 
 Pull requests say how the change was verified. For anything that only runs on

@@ -1,7 +1,7 @@
 """Prometheus text of the GPU nodes, found from the model endpoint settings.
 
-Behind the gateway's `/metrics/*` (the tools key is checked there):
-  /metrics/targets  → JSON list of targets: name, kind (vllm | gpu), node
+Behind the gateway's `/metrics/*` (the metrics key is checked there):
+  /metrics/targets  → JSON list of targets: name, kind (vllm | gpu), node, url
   /metrics/<name>   → that target's text; image servers in vLLM's series names
 A name is only ever one the settings produced: the request never picks an upstream.
 """
@@ -22,17 +22,16 @@ LOG = logging.getLogger("metrics-shim")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
 
 SCRAPE_TIMEOUT_SEC = float(os.getenv("SCRAPE_TIMEOUT_SEC", "5.0"))
-IMAGEGEN_SHIM_URL = os.getenv("IMAGEGEN_SHIM_URL", "http://imagegen-shim:9100").rstrip("/")
-#: Node hostnames from gpu-exporter, re-read after this long.
+#: Cache lifetime of node hostnames from gpu-exporter.
 HOSTNAME_TTL_SEC = 300.0
 
 TARGETS: dict[str, Target] = {t.name: t for t in discover(dict(os.environ))}
 LOG.info("Metrics targets: %s", ", ".join(TARGETS) or "none")
 
 _hostnames: dict[str, tuple[float, str]] = {}
-_NODE_INFO = re.compile(r'^kloudchat_node_info\{[^}]*hostname="([^"]+)"', re.M)
+_NODE_INFO = re.compile(r'^kloudllm_node_info\{[^}]*hostname="([^"]+)"', re.M)
 
-app = FastAPI(title="KloudChat Metrics Shim")
+app = FastAPI(title="KloudLLM Metrics Shim")
 
 
 async def _get(client: httpx.AsyncClient, url: str) -> httpx.Response | None:
@@ -71,18 +70,9 @@ async def targets() -> dict:
                 "name": target.name,
                 "kind": "gpu" if target.kind == "gpu" else "vllm",
                 "node": await _hostname(client, target.address),
+                "url": target.url,
             })
     return {"targets": rows}
-
-
-async def _in_flight(client: httpx.AsyncClient, url: str) -> int | None:
-    response = await _get(client, f"{IMAGEGEN_SHIM_URL}/health")
-    if not response or response.status_code != 200:
-        return None
-    for row in response.json().get("backends", []):
-        if str(row.get("url", "")).rstrip("/") == url:
-            return int(row.get("inFlight") or 0)
-    return None
 
 
 @app.get("/metrics/{name}", response_class=PlainTextResponse)
@@ -101,4 +91,4 @@ async def metrics(name: str) -> str:
             raise HTTPException(502, "target did not answer")
         response = await _get(client, f"{target.url}/metrics")
         text = response.text if response and response.status_code == 200 else None
-        return image_text(target.model, text, await _in_flight(client, target.url))
+        return image_text(target.model, text)

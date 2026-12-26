@@ -1,4 +1,4 @@
-# lib.sh variables are used by the scripts that source it
+# lib.sh variables used by the scripts that source it
 disable=SC2034
 
 # Resolve `source`d helpers

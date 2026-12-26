@@ -19,7 +19,7 @@ for arg in "$@"; do
   esac
 done
 
-CONF=/etc/sysctl.d/99-kloudchat-tuning.conf
+CONF=/etc/sysctl.d/99-kloudllm-tuning.conf
 
 hdr "Host tuning (sysctl)"
 
@@ -39,7 +39,7 @@ fi
 [[ $EUID -ne 0 ]] && exec sudo "$0" "$@"
 
 cat > "$CONF" <<'EOF'
-# KloudChat host tuning: keep mmap'd model weights in the file cache
+# KloudLLM host tuning: keep mmap'd model weights in the file cache
 vm.swappiness = 10
 EOF
 ok "$CONF written"

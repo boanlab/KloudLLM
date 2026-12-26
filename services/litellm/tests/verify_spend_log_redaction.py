@@ -10,8 +10,8 @@ import litellm
 from litellm.proxy.proxy_server import general_settings
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
-PROMPT_SECRET = "KCHAT_PROMPT_MUST_NOT_REACH_SPEND_LOGS"
-RESPONSE_SECRET = "KCHAT_RESPONSE_MUST_NOT_REACH_SPEND_LOGS"
+PROMPT_SECRET = "KLOUDLLM_PROMPT_MUST_NOT_REACH_SPEND_LOGS"
+RESPONSE_SECRET = "KLOUDLLM_RESPONSE_MUST_NOT_REACH_SPEND_LOGS"
 
 
 def main() -> None:
@@ -27,7 +27,7 @@ def main() -> None:
                 message=litellm.Message(content=RESPONSE_SECRET, role="assistant"),
             )
         ],
-        model="strict-local/test",
+        model="local/test",
         usage=litellm.Usage(completion_tokens=2, prompt_tokens=2, total_tokens=4),
     )
     standard = {
@@ -35,21 +35,21 @@ def main() -> None:
         "response": {"role": "assistant", "content": RESPONSE_SECRET},
         # Required by StandardLoggingPayload in the pinned LiteLLM.
         "model_map_information": {
-            "model_map_key": "strict-local/test",
+            "model_map_key": "local/test",
             "model_map_value": None,
         },
         "metadata": {"user_api_key_end_user_id": "redaction-contract"},
     }
     payload = get_logging_payload(
         kwargs={
-            "model": "strict-local/test",
+            "model": "local/test",
             "messages": standard["messages"],
             "standard_logging_object": standard,
             "litellm_params": {
                 "metadata": {"user_api_key": "test-key"},
                 "proxy_server_request": {
                     "body": {
-                        "model": "strict-local/test",
+                        "model": "local/test",
                         "messages": standard["messages"],
                     }
                 },

@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # Usage: build-push-images.sh [--ns NS] [--tag TAG] [--no-push] [--push-only] [--multi-arch] [SERVICE...]
 #
-# Manual build + push of KloudChat's service images (<NS>/kloudchat-*). The
+# Manual build + push of KloudLLM's service images (<NS>/kloudllm-*). The
 # usual path is .github/workflows/publish-images.yml; setup.sh pulls what is
-# published. vLLM is built per node by install-vllm.sh.
+# published. vLLM is built per node by `scripts/node.sh install`.
 #
 #   SERVICE...      image short-names to build (default: all):
-#                   crawl4ai-shim, search-shim, whisper-shim, imagegen-shim, metrics-shim, code-interpreter, deep-research, index-shim, ocr-shim, gpu-exporter
+#                   metrics-shim, gpu-exporter, portal
 #   --no-push       build only
 #   --push-only     push existing local images only
 #   --multi-arch    linux/amd64,linux/arm64 via buildx (needs buildx + QEMU; always pushes)
-#   --ns NS         namespace (default KLOUDCHAT_IMAGE_NS from .env, else boanlab)
-#   --tag TAG       tag (default KLOUDCHAT_IMAGE_TAG from .env, else latest)
+#   --ns NS         namespace (default KLOUDLLM_IMAGE_NS from .env, else boanlab)
+#   --tag TAG       tag (default KLOUDLLM_IMAGE_TAG from .env, else latest)
 #
 # Pushing needs `docker login`.
 set -euo pipefail
@@ -20,19 +20,11 @@ __SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$__SCRIPT_DIR/lib.sh"
 cd "$__SCRIPT_DIR/.."
 
-# "short-name|dockerfile|context". Image = <NS>/kloudchat-<short>:<TAG>,
-# matching compose's image:
+# "short-name|dockerfile|context"; image <NS>/kloudllm-<short>:<TAG>, as in compose
 BUILD_TABLE=(
-  "crawl4ai-shim|services/crawl4ai-shim/Dockerfile|services/crawl4ai-shim"
-  "search-shim|services/search-shim/Dockerfile|services/search-shim"
-  "whisper-shim|services/whisper-shim/Dockerfile|services/whisper-shim"
-  "imagegen-shim|services/imagegen-shim/Dockerfile|services/imagegen-shim"
   "metrics-shim|services/metrics-shim/Dockerfile|services/metrics-shim"
-  "code-interpreter|services/code-interpreter/Dockerfile|services/code-interpreter"
-  "deep-research|services/deep-research/Dockerfile|services/deep-research"
-  "index-shim|services/index-shim/Dockerfile|services/index-shim"
-  "ocr-shim|services/ocr-shim/Dockerfile|services/ocr-shim"
   "gpu-exporter|services/gpu-exporter/Dockerfile|services/gpu-exporter"
+  "portal|portal/Dockerfile|portal"
 )
 
 NS=""; TAG=""; DO_BUILD=1; DO_PUSH=1; MULTI=0; SELECTED=()
@@ -49,9 +41,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-NS="${NS:-$(env_get KLOUDCHAT_IMAGE_NS 2>/dev/null || true)}"; NS="${NS:-boanlab}"
-TAG="${TAG:-$(env_get KLOUDCHAT_IMAGE_TAG 2>/dev/null || true)}"; TAG="${TAG:-latest}"
-img_of() { echo "${NS}/kloudchat-${1}:${TAG}"; }
+NS="${NS:-$(env_get KLOUDLLM_IMAGE_NS 2>/dev/null || true)}"; NS="${NS:-boanlab}"
+TAG="${TAG:-$(env_get KLOUDLLM_IMAGE_TAG 2>/dev/null || true)}"; TAG="${TAG:-latest}"
+img_of() { echo "${NS}/kloudllm-${1}:${TAG}"; }
 
 if (( ${#SELECTED[@]} )); then
   _filtered=()
@@ -66,21 +58,21 @@ if (( ${#SELECTED[@]} )); then
   BUILD_TABLE=("${_filtered[@]}")
 fi
 
-hdr "KloudChat images ${NS}/kloudchat-*:${TAG}  (build=${DO_BUILD} push=${DO_PUSH} multi-arch=${MULTI})"
+hdr "KloudLLM images ${NS}/kloudllm-*:${TAG}  (build=${DO_BUILD} push=${DO_PUSH} multi-arch=${MULTI})"
 for e in "${BUILD_TABLE[@]}"; do IFS='|' read -r s _ _ <<<"$e"; echo "  $(img_of "$s")"; done
 
 if (( MULTI )); then
   (( DO_PUSH )) || { err "--multi-arch requires push (multi-platform can't be loaded locally). can't be used with --no-push"; exit 2; }
   docker buildx version >/dev/null 2>&1 || { err "docker buildx required (multi-arch)"; exit 1; }
-  if ! docker buildx inspect kloudchat-builder >/dev/null 2>&1; then
+  if ! docker buildx inspect kloudllm-builder >/dev/null 2>&1; then
     info "creating buildx builder (docker-container driver)"
-    docker buildx create --name kloudchat-builder --driver docker-container --bootstrap >/dev/null
+    docker buildx create --name kloudllm-builder --driver docker-container --bootstrap >/dev/null
   fi
   PLAT="linux/amd64,linux/arm64"
   for e in "${BUILD_TABLE[@]}"; do
     IFS='|' read -r short df ctx <<<"$e"; img="$(img_of "$short")"
     hdr "buildx ${img}  [${PLAT}]"
-    docker buildx build --builder kloudchat-builder --platform "$PLAT" \
+    docker buildx build --builder kloudllm-builder --platform "$PLAT" \
       -t "$img" -f "$df" --push "$ctx"
   done
   ok "multi-arch build+push done (${#BUILD_TABLE[@]})"
@@ -99,7 +91,7 @@ fi
 
 if (( DO_PUSH )); then
   hdr "push → Docker Hub"
-  docker info 2>/dev/null | grep -q "Username:" || warn "docker login not confirmed — if push fails, run 'docker login' first."
+  grep -q "Username:" <<<"$(docker info 2>/dev/null)" || warn "docker login not confirmed — if push fails, run 'docker login' first."
   for e in "${BUILD_TABLE[@]}"; do
     IFS='|' read -r short _ _ <<<"$e"; img="$(img_of "$short")"
     echo "  → $img"

@@ -1,0 +1,69 @@
+# Which models run on which GPU node. Copy to nodes.yaml (untracked) and edit;
+# `./scripts/setup.sh nodes check` estimates whether it fits, `nodes apply`
+# brings the nodes to it. Model ids and their defaults: kloudllm/models.yaml.
+
+defaults:
+  # Repository path on each node, relative to the SSH user's home
+  remote_dir: KloudLLM
+  models_root: /var/lib/vllm/models
+  # Hardware metrics container on every node
+  gpu_exporter: true
+
+nodes:
+  # One RTX PRO 6000: chat, retrieval and transcription
+  - host: ops@10.0.0.11
+    # Address LiteLLM calls; the SSH host by default
+    # address: 10.0.0.11
+    # For `check --offline` only; probed otherwise
+    gpu: pro6000
+    cards: 1
+    card_memory: 95.6GiB
+    models:
+      - id: qwen3.8-27b
+        max_len: 131072
+        gpu_util: 0.66
+      - id: bge-m3
+        gpu_util: 0.05
+      - id: bge-reranker-v2-m3
+        gpu_util: 0.05
+      - id: whisper-large-v3
+
+  # GB10: the quality model to itself
+  - host: ops@10.0.0.12
+    gpu: gb10
+    cards: 1
+    card_memory: 119GiB
+    models:
+      - qwen3.8-flash
+
+  # Two cards: image models pinned per card, speech beside the smaller one
+  - host: ops@10.0.0.13
+    gpu: pro6000
+    cards: 2
+    card_memory: 95.6GiB
+    models:
+      - id: qwen-image-edit-2511
+        cards: [1]
+      - id: qwen-image-2512
+        cards: [0]
+      - id: z-image-turbo
+        cards: [0]
+      - id: qwen3-tts
+        cards: [1]
+
+  # Listed for metrics only: nothing is checked, started or stopped here
+  # - host: ops@10.0.0.14
+  #   hold: true
+
+# Instance fields (all but id optional)
+#
+#   id                   model id from kloudllm/models.yaml
+#   name                 container kloudllm-<name>; = id (a second instance: <id>-2)
+#   port                 host port; the catalogue's (a second instance needs its own)
+#   cards                CUDA ordinals; unset takes cards 0..tensor_parallel-1
+#   max_len              --max-model-len; the catalogue's, else the native context
+#   gpu_util             --gpu-memory-utilization; the catalogue's, else the estimate
+#   tensor_parallel      --tensor-parallel-size; the catalogue's, else 1
+#   concurrent_sessions  full-length sessions the KV estimate assumes
+#   args                 extra vLLM flags, after the catalogue's
+#   env                  extra container environment

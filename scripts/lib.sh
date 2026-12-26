@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
-[[ -n "${__KC_LIB_SH:-}" ]] && return 0
-__KC_LIB_SH=1
+[[ -n "${__KLOUDLLM_LIB_SH:-}" ]] && return 0
+__KLOUDLLM_LIB_SH=1
 
 __R='\033[0;31m'; __G='\033[0;32m'; __Y='\033[1;33m'
 __B='\033[1;34m'; __N='\033[0m'
@@ -46,13 +46,13 @@ env_set() {
   [[ -f "$file" ]] || { echo "[env_set] error: ${file} not found" >&2; return 1; }
   if grep -qE "^${key}=" "$file"; then sed -i "s|^${key}=.*|${key}=${val}|" "$file"
   else
-    # File without a trailing newline
+    # missing trailing newline
     [[ -s "$file" && -n "$(tail -c 1 "$file")" ]] && printf '\n' >> "$file"
     printf '%s=%s\n' "$key" "$val" >> "$file"
   fi
 }
 
-# Read and write check on $1 before a tmp+mv regeneration
+# Read/write check on $1 before a tmp+mv regeneration
 assert_regen_writable() {
   local f="$1" d owner me; d="$(dirname "$f")"; me="$(id -un)"
   if [[ -e "$f" && ! -r "$f" ]]; then
@@ -116,33 +116,8 @@ get_free_disk_gb() {
   df -BG "${1:-.}" 2>/dev/null | awk 'NR==2 {gsub("G",""); print $4; exit}'
 }
 
-# Compute capability of GPU 0 ("12.0"); empty when the driver cannot answer
-gpu_compute_cap() {
-  has_nvidia_gpu || { echo ""; return; }
-  nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null \
-    | head -1 | tr -dc '0-9.'
-}
-
-# OS reserve (GiB) on a unified-memory node; must equal
-# scheduler/inventory.py::_UNIFIED_RESERVE_BYTES
-UNIFIED_RESERVE_GB=12
-
-# Usable GPU memory (GiB), 0 without a GPU; unified-memory cards report [N/A]
-# to nvidia-smi, so MemTotal minus the OS reserve stands in
-gpu_usable_vram_gb() {
-  has_nvidia_gpu || { echo 0; return; }
-  local mib kb total
-  mib="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -dc '0-9')"
-  if [[ -n "$mib" ]]; then echo $(( mib / 1024 )); return; fi
-  kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)"
-  [[ -n "$kb" ]] || { echo 0; return; }
-  total=$(( kb / 1024 / 1024 ))
-  (( total > UNIFIED_RESERVE_GB )) && echo $(( total - UNIFIED_RESERVE_GB )) || echo 0
-}
-
-# OpenRouter commercial catalogue, one array per provider, in picker order.
-# Ids: https://openrouter.ai/api/v1/models. Only providers in OR_PROVIDER_ALLOW
-# are registered; TENCENT, XIAOMI and MINIMAX are outside the default list.
+# OpenRouter commercial models per provider, in picker order
+# (ids: https://openrouter.ai/api/v1/models)
 OPENAI_MODELS=(gpt-6-astra gpt-6.1-sol gpt-6.1-terra gpt-6-luna gpt-5.4-nano gpt-5.3-codex gpt-oss-120b gpt-oss-20b)
 ANTHROPIC_MODELS=(claude-fable-5.2 claude-opus-5.5 claude-sonnet-5.5 claude-haiku-5.5)
 GOOGLE_MODELS=(gemini-4-argon gemini-4-carbon gemini-4-hydrogen gemini-3.8-flash gemini-3.5-flash-lite gemma-4-31b-it gemma-4-26b-a4b-it gemma-3-27b-it gemma-3-12b-it
@@ -171,8 +146,7 @@ OR_PROVIDERS=(openai:OPENAI anthropic:ANTHROPIC google:GOOGLE x-ai:XAI
 # Default for an empty OR_PROVIDER_ALLOW (`*` = every provider)
 OR_PROVIDER_ALLOW_DEFAULT="qwen,deepseek,anthropic,google,moonshotai,nvidia,openai,perplexity,x-ai,z-ai,bytedance-seed,meta-llama,mistralai"
 
-# Image generation, cheapest per picture first (picker default). Criteria: Korean
-# text rendered right, 16:9 kept, served on chat/completions
+# Image models, cheapest first (picker default); chosen for Korean text, 16:9, chat/completions
 OR_IMAGE_MODELS=(
   bytedance-seed/seedream-5-0-flash
   bytedance-seed/seedream-5-5
@@ -181,9 +155,7 @@ OR_IMAGE_MODELS=(
   openai/gpt-5.4-image-2
   google/gemini-3-pro-image
 )
-# USD per image_output token. Gemini spends ~1290 tokens on a picture; image-only
-# models are priced as 4175 tokens per 1K picture; GPT-5.4 Image 2 as $0.127 over
-# 3866 tokens. KloudChat charges usage.cost.
+# USD per image_output token (image-only models: per-picture price / 4175 tokens)
 declare -A MODEL_IMAGE_OUT_COST=(
   [bytedance-seed/seedream-5-0-flash]=0.0000043114
   [bytedance-seed/seedream-5-5]=0.0000047904
@@ -192,8 +164,7 @@ declare -A MODEL_IMAGE_OUT_COST=(
   [openai/gpt-5.4-image-2]=0.0000329196
   [google/gemini-3-pro-image]=0.00012
 )
-# Audio generation through chat/completions (streaming required): gpt-audio per
-# token, lyria per clip
+# Audio models on chat/completions (streaming required)
 OR_AUDIO_MODELS=(
   openai/gpt-audio-mini
   openai/gpt-audio
@@ -210,7 +181,7 @@ declare -A MODEL_AUDIO_IN_PM=(
   [openai/gpt-audio]=32.00
   [google/lyria-3-clip-preview]=0.00
 )
-# USD per clip; the catalogue states it in the model description, not `pricing`
+# USD per clip (stated in the catalogue description, not `pricing`)
 declare -A MODEL_AUDIO_PER_CALL=(
   [google/lyria-3-clip-preview]=0.04
 )
@@ -224,107 +195,7 @@ declare -A MODEL_IMAGE_IN_PM=(
   [google/gemini-3-pro-image]=2.00
 )
 
-# vLLM catalogue: download alias → HF repo
-declare -A VLLM_MODELS=(
-  # Chat, NVFP4
-  [qwen3.8-27b-nvfp4]="unsloth/Qwen3.8-27B-NVFP4"
-  # Quality and judging, MoE, NVFP4 body and FP8 PLE table
-  [qwen3.8-flash-next-nvfp4]="nvidia/Qwen3.8-Flash-Next-NVFP4"
-  # Retrieval embeddings and reranking, BF16
-  [bge-m3]="BAAI/bge-m3"
-  [bge-reranker-v2-m3]="BAAI/bge-reranker-v2-m3"
-  # Transcription, FP16
-  [whisper-large-v3]="openai/whisper-large-v3"
-)
-: "${VLLM_MODELS_ROOT:=$(env_get VLLM_MODELS_ROOT)}"
-: "${VLLM_MODELS_ROOT:=/var/lib/vllm/models}"
-
-# Resident weight size (GiB) for the fit check; the checkpoint size except
-# flash-next (PLE table off the GPU)
-declare -A VLLM_MODEL_WEIGHT_GB=(
-  [qwen3.8-27b-nvfp4]=22
-  [qwen3.8-flash-next-nvfp4]=79
-  [bge-m3]=3
-  [bge-reranker-v2-m3]=3
-  [whisper-large-v3]=4
-)
-# GiB over the weights: activations plus KV for one request
-VLLM_RUNTIME_HEADROOM_GB=6
-
-# vllm-omni models (docker-compose.vllm-omni.yml): download alias → HF repo; picture models in diffusers
-# layout, weights under VLLM_MODELS_ROOT/<alias>
-declare -A OMNI_MODELS=(
-  [z-image-turbo]="Tongyi-MAI/Z-Image-Turbo"
-  [qwen-image-2512]="Qwen/Qwen-Image-2512"
-  [qwen-image-edit-2511]="Qwen/Qwen-Image-Edit-2511"
-  # Speech (talker plus speech_tokenizer/), not a diffusers layout
-  [qwen3-tts]="Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
-)
-# Download size (GiB), for the disk check
-declare -A OMNI_MODEL_DISK_GB=(
-  [z-image-turbo]=31
-  [qwen-image-2512]=54
-  [qwen-image-edit-2511]=58
-  [qwen3-tts]=5
-)
-# Compose service and served port per alias
-declare -A OMNI_SERVICE=(
-  [z-image-turbo]=omni-z-image
-  [qwen-image-2512]=omni-qwen-image
-  [qwen-image-edit-2511]=omni-qwen-image-edit
-  [qwen3-tts]=omni-qwen3-tts
-)
-declare -A OMNI_PORT=(
-  [z-image-turbo]=8091
-  [qwen-image-2512]=8092
-  [qwen-image-edit-2511]=8093
-  [qwen3-tts]=8094
-)
-
-# Download set for a node without an explicit model list
-VLLM_PREFERRED_MODELS=(qwen3.8-27b-nvfp4)
-
-# Usable-VRAM floor (GiB): the RTX 5090
-VLLM_MIN_USABLE_VRAM_GB=32
-# System memory for Flash-Next on a discrete card (GiB): 48 GiB PLE table plus headroom
-VLLM_FLASHNEXT_MIN_RAM_GB=64
-
-# Prints why this node cannot serve alias $1 and returns 1; 0 silently otherwise
-vllm_model_unservable_reason() {
-  local alias="$1" weight="${VLLM_MODEL_WEIGHT_GB[$1]:-0}"
-  local vram; vram="$(gpu_usable_vram_gb)"
-  if ! has_nvidia_gpu; then
-    echo "no NVIDIA GPU on this node"; return 1
-  fi
-  if ! gpu_is_supported; then
-    echo "$(get_gpu_name) is not a supported card (GB10, RTX 5090, RTX PRO 5000/6000)"; return 1
-  fi
-  if (( vram > 0 && vram < VLLM_MIN_USABLE_VRAM_GB )); then
-    echo "the card has ${vram}GiB usable; this catalogue needs ${VLLM_MIN_USABLE_VRAM_GB}GiB before anything places with room to run"
-    return 1
-  fi
-  # 79 GiB resident: GB10 or RTX PRO 6000 only; on the latter the 48 GiB PLE
-  # table is pinned in system RAM
-  if [[ "$alias" == qwen3.8-flash-next-nvfp4 ]]; then
-    local class; class="$(detect_gpu_class)"
-    if ! [[ "$class" =~ ^(gb10|pro6000)$ ]]; then
-      echo "needs a GB10 or an RTX PRO 6000"; return 1
-    fi
-    local ram_gb; ram_gb=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0) / 1024 / 1024 ))
-    if [[ "$class" == pro6000 ]] && (( ram_gb < VLLM_FLASHNEXT_MIN_RAM_GB )); then
-      echo "needs ${VLLM_FLASHNEXT_MIN_RAM_GB}GiB of system memory for its PLE table; this node has ${ram_gb}GiB"
-      return 1
-    fi
-  fi
-  local need=$(( weight + VLLM_RUNTIME_HEADROOM_GB ))
-  if (( weight > 0 && vram > 0 && vram < need )); then
-    echo "needs ~${need}GiB (weights ${weight} + runtime ${VLLM_RUNTIME_HEADROOM_GB}) but the card has ${vram}GiB"
-    return 1
-  fi
-  return 0
-}
-
-# vLLM base image, multi-arch; install-vllm.sh pins its digest per node
+# Multi-arch vLLM base image; node.sh install pins its digest
 VLLM_IMAGE_LATEST="vllm/vllm-openai:latest"
 
 vllm_default_image() {
@@ -339,8 +210,7 @@ image_base_digest() {
   docker image inspect "$1" --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' 2>/dev/null
 }
 
-# Declared prices, USD per 1M tokens; or_refresh_prices overlays the live
-# catalogue. Local models are 0.
+# Declared prices, USD per 1M tokens; or_refresh_prices overlays live ones
 declare -A MODEL_PRICE_IN_PM=(
   [gpt-6-astra]=10  [gpt-6.1-sol]=2  [gpt-6.1-terra]=1
   [gpt-6-luna]=0.1  [gpt-5.4-nano]=0.2  [gpt-5.3-codex]=1.75
@@ -416,8 +286,7 @@ declare -A MODEL_PRICE_OUT_PM=(
   [kimi-k3]=16.0
 )
 
-# OpenRouter twins of local models, USD per 1M tokens,
-# keyed by slug; or_price prefers the live figure
+# OpenRouter twins of local models, USD per 1M tokens, keyed by slug
 declare -A OR_TWIN_PRICE_IN_PM=(
   [qwen/qwen3.8-27b]=0.42  [qwen/qwen3.8-flash]=0.15
 )
@@ -447,9 +316,8 @@ or_catalogue() {
   cat "$__OR_CATALOGUE_CACHE"
 }
 
-# model_info lines for a slug that takes an effort: supports_reasoning (without
-# it drop_params discards reasoning_effort) and the levels KloudChat reads.
-# Nothing when the catalogue is unreachable or the model takes no effort.
+# model_info reasoning lines for a slug; supports_reasoning keeps drop_params
+# from discarding reasoning_effort
 or_reasoning_info() {
   local slug="$1"
   or_catalogue 2>/dev/null \
@@ -459,15 +327,13 @@ or_reasoning_info() {
         | (.reasoning // {}) as $r
         | "      supports_reasoning: true",
           (($r.supported_efforts // []) | select(length > 0)
-            | "      kchat_reasoning_efforts: [" + (map(tojson) | join(", ")) + "]"),
-          ($r.default_effort // empty | "      kchat_reasoning_default: " + tojson),
-          "      kchat_reasoning_mandatory: " + (($r.mandatory // false) | tostring)
+            | "      kloudllm_reasoning_efforts: [" + (map(tojson) | join(", ")) + "]"),
+          ($r.default_effort // empty | "      kloudllm_reasoning_default: " + tojson),
+          "      kloudllm_reasoning_mandatory: " + (($r.mandatory // false) | tostring)
       ' 2>/dev/null || true
 }
 
-# model_info lines for a slug: context window, vision input, and
-# supports_function_calling: false when the model takes no tools. Nothing when
-# the catalogue is unreachable or the slug unknown.
+# model_info capability lines for a slug: context window, vision, tool support
 or_capability_info() {
   local slug="$1"
   or_catalogue 2>/dev/null \
@@ -479,8 +345,7 @@ or_capability_info() {
       ' 2>/dev/null || true
 }
 
-# Live price or the declared fallback, USD per 1M tokens
-#   or_price <slug> in|out [fallback]
+# Live price or declared fallback, USD per 1M tokens: or_price <slug> in|out [fallback]
 or_price() {
   local slug="$1" field="$2" fallback="${3:-}" key live
   if [[ "$field" == "in" ]]; then
@@ -495,8 +360,8 @@ or_price() {
   [[ -n "$live" && "$live" != "null" ]] && echo "$live" || echo "$fallback"
 }
 
-# Live prices over the declared tables, in place; sets OR_PRICE_TOTAL and
-# OR_PRICE_MOVED. Run in the current shell, never in a command substitution.
+# Live prices over the declared tables; sets OR_PRICE_TOTAL, OR_PRICE_MOVED
+# (current shell only, not in a command substitution)
 or_refresh_prices() {
   has_openrouter || return 0
   local live; live="$(or_catalogue 2>/dev/null)" || return 0
@@ -527,8 +392,7 @@ or_refresh_prices() {
   OR_PRICE_TOTAL=$total; OR_PRICE_MOVED=$moved
 }
 
-# OpenRouter's free chat models, one slug per line: zero price both ways, text
-# output, `:free` suffix, guardrail models excluded
+# Free OpenRouter chat models (`:free`, text output, no guardrail models), after filters
 or_free_models() {
   local m
   while IFS= read -r m; do
@@ -537,7 +401,7 @@ or_free_models() {
   return 0
 }
 
-# The same before the provider and exclusion filters
+# Free chat models before filters
 or_free_models_all() {
   has_openrouter || return 0
   command -v jq &>/dev/null || return 0
@@ -551,7 +415,7 @@ or_free_models_all() {
         | .id' 2>/dev/null | sort
 }
 
-# Provider filter: OR_PROVIDER_ALLOW (shell environment first, then .env)
+# OR_PROVIDER_ALLOW (shell environment, then .env)
 or_provider_allowed() {  # $1=provider
   local spec="${OR_PROVIDER_ALLOW-$(env_get OR_PROVIDER_ALLOW)}" p
   spec="${spec//[[:space:]]/}"
@@ -563,7 +427,7 @@ or_provider_allowed() {  # $1=provider
 }
 
 # Provider filter plus OR_MODEL_EXCLUDE (`provider/`, `provider/model` or glob)
-__or_filter_excluded() {  # $1=provider/model slug (free slugs keep their :free suffix)
+__or_filter_excluded() {  # $1=provider/model slug, :free kept
   local slug="$1" spec="${OR_MODEL_EXCLUDE-$(env_get OR_MODEL_EXCLUDE)}" pat
   or_provider_allowed "${slug%%/*}" || return 0
   [[ -n "$spec" ]] || return 1
@@ -578,14 +442,10 @@ __or_filter_excluded() {  # $1=provider/model slug (free slugs keep their :free 
   return 1
 }
 
-# ── Run policy: which OpenRouter endpoints a model may run on (docs/models.md) ──
-# Settings read from the shell environment first, then .env: OR_OPEN_WEIGHT_POLICY,
-# OR_OPEN_WEIGHT (glob list; default below), OR_PROVIDER_PIN, OR_ZDR_ONLY,
-# OR_OPEN_WEIGHT_QUANTIZATIONS. Endpoint facts come from the public
-# /api/v1/models/<id>/endpoints and /api/v1/endpoints/zdr.
+# ── Run policy: OpenRouter endpoints a model may run on (docs/models.md) ──
 OR_OPEN_WEIGHT_DEFAULT="openai/gpt-oss-*,google/gemma-*,meta-llama/*,nvidia/nemotron-*,deepseek/*,z-ai/*,moonshotai/*,qwen/qwen3-coder*,qwen/qwen3.5-*,qwen/qwen3.6-*,qwen/qwen3-vl-*,mistralai/mistral-nemo,mistralai/ministral-*,mistralai/mistral-small-*"
 
-__or_setting() {  # $1=NAME: shell environment first, then .env
+__or_setting() {  # $1=NAME: shell environment, then .env
   local n="$1"
   if [[ -n "${!n+set}" ]]; then echo "${!n}"; else env_get "$n"; fi
 }
@@ -595,16 +455,16 @@ __or_policy_active() {
      || "$(__or_setting OR_ZDR_ONLY)" == 1 || -n "$(__or_setting OR_PROVIDER_PIN)" ]]
 }
 
-# Per-run scratch directory for fetched endpoint data and decisions
+# Per-run scratch directory: endpoint data, decisions
 __or_work() {
-  if [[ -z "${KC_OR_WORK:-}" || ! -d "${KC_OR_WORK}" ]]; then
-    KC_OR_WORK="$(mktemp -d -t kc-or-work.XXXXXX)"; export KC_OR_WORK
-    [[ -z "$(trap -p EXIT)" ]] && trap 'rm -rf "${KC_OR_WORK:-}"' EXIT
+  if [[ -z "${KLOUDLLM_OR_WORK:-}" || ! -d "${KLOUDLLM_OR_WORK}" ]]; then
+    KLOUDLLM_OR_WORK="$(mktemp -d -t kloudllm-or-work.XXXXXX)"; export KLOUDLLM_OR_WORK
+    [[ -z "$(trap -p EXIT)" ]] && trap 'rm -rf "${KLOUDLLM_OR_WORK:-}"' EXIT
   fi
-  echo "$KC_OR_WORK"
+  echo "$KLOUDLLM_OR_WORK"
 }
 
-# Public OpenRouter GET into a file, cached per run; rc 1 when unreachable
+# Public OpenRouter GET into a cached file; rc 1 when unreachable
 __or_fetch() {  # $1=api path  $2=cache file
   [[ -s "$2" ]] && return 0
   [[ -e "$2.fail" ]] && return 1
@@ -616,12 +476,12 @@ __or_fetch() {  # $1=api path  $2=cache file
 }
 
 or_zdr_file() { local w; w="$(__or_work)"; __or_fetch endpoints/zdr "$w/zdr.json" && echo "$w/zdr.json"; }
-or_endpoints_file() {  # $1=slug (a :free suffix is dropped)
+or_endpoints_file() {  # $1=slug, :free dropped
   local w slug="${1%:free}"; w="$(__or_work)"
   __or_fetch "models/${slug}/endpoints" "$w/ep/${slug//\//__}.json" && echo "$w/ep/${slug//\//__}.json"
 }
 
-# `pattern=Provider|Provider` entries of OR_PROVIDER_PIN that match $1; first match wins
+# Providers of the first OR_PROVIDER_PIN `pattern=Provider|Provider` entry matching $1
 __or_pin_for() {
   local slug="$1" spec pat val IFS=','
   spec="$(__or_setting OR_PROVIDER_PIN)"
@@ -647,7 +507,7 @@ __or_is_open_weight() {
   return 1
 }
 
-# Decision JSON for one model (see scripts/or_policy.py), cached per run. Warnings print once.
+# Decision JSON for one model (scripts/or_policy.py), cached per run
 or_decision() {  # $1=provider/model slug
   local slug="$1" w f ep zdr
   __or_policy_active || { echo '{"policy":"none","exclude":false,"provider":null}'; return 0; }
@@ -671,41 +531,41 @@ or_decision() {  # $1=provider/model slug
   cat "$f"
 }
 
-# True when the run policy leaves the model out of the registry
+# Model left out by the run policy
 or_policy_excluded() {
   [[ "$(or_decision "$1" | jq -r '.exclude // false' 2>/dev/null)" == true ]]
 }
 
-# Whether the OpenRouter name carries a model the policy or the filters leave out
-or_model_excluded() {  # $1=provider/model slug (free slugs keep their :free suffix)
+# Model left out by the filters or the run policy
+or_model_excluded() {  # $1=provider/model slug, :free kept
   __or_filter_excluded "$1" && return 0
   or_policy_excluded "$1"
 }
 
-# litellm_params lines for a model: `extra_body.provider` when the policy sets one
+# litellm_params `extra_body.provider` line, when the policy sets one
 or_provider_params() {  # $1=slug
   local p; p="$(or_decision "$1" | jq -c '.provider // empty' 2>/dev/null)"
   [[ -n "$p" ]] && echo "      extra_body: {\"provider\": ${p}}"
   return 0
 }
 
-# Route suffix: a pinned model has its provider order, so no :floor sort on top
+# Route suffix; none for a pinned model (its provider order replaces :floor)
 or_route_variant() {  # $1=slug  $2=default suffix
   if [[ -n "$(or_decision "$1" | jq -r '.pinned // empty' 2>/dev/null)" ]]; then return 0; fi
   echo -n "$2"
 }
 
-# model_info lines for a model: what KloudChat shows in the picker
+# model_info run-policy lines for the client picker
 or_policy_info() {  # $1=slug
   or_decision "$1" | jq -r '
     select(.policy != "none")
-    | "      kchat_run_policy: " + (.policy | tojson),
-      (if .pinned then "      kchat_provider_pinned: " + (.pinned | tojson) else empty end),
-      (if .quantization then "      kchat_quantization: " + (.quantization | tojson) else empty end),
-      (if .zdr != null then "      kchat_zdr: " + (.zdr | tostring) else empty end)' 2>/dev/null || true
+    | "      kloudllm_run_policy: " + (.policy | tojson),
+      (if .pinned then "      kloudllm_provider_pinned: " + (.pinned | tojson) else empty end),
+      (if .quantization then "      kloudllm_quantization: " + (.quantization | tojson) else empty end),
+      (if .zdr != null then "      kloudllm_zdr: " + (.zdr | tostring) else empty end)' 2>/dev/null || true
 }
 
-# One slug per line: what the run policy takes out of the registered models
+# Models the run policy leaves out, one slug per line
 or_policy_excluded_list() {
   local m prov var
   has_openrouter || return 0
@@ -724,7 +584,7 @@ or_policy_excluded_list() {
   return 0
 }
 
-# Every OpenRouter model the two filters remove, one slug per line
+# Models the provider/exclude filters leave out, one slug per line
 or_excluded_list() {
   local m prov var
   has_openrouter || return 0
@@ -776,7 +636,6 @@ or_price_drift() {
       fi
     done
   done
-  # Twins of local models
   for slug in "${!OR_TWIN_PRICE_IN_PM[@]}"; do
     actual="$(jq -r --arg s "$slug" '
       .data[] | select(.id == $s)
@@ -796,8 +655,7 @@ or_price_drift() {
     fi
   done
 
-  # image_output per image token; audio/audio_output per audio token. Image-only
-  # models appear only in the image listing
+  # Image-only models appear only in the image listing
   local id declared actual_out actual_in images
   images="$(curl -sf --max-time 20 'https://openrouter.ai/api/v1/models?output_modalities=image' \
              -H "Authorization: Bearer ${key}" 2>/dev/null)" || images='{"data":[]}'
@@ -813,7 +671,6 @@ or_price_drift() {
     fi
   done
   for id in "${OR_AUDIO_MODELS[@]}"; do
-    # Per-clip price is stated in the description, not in `pricing`
     if [[ -n "${MODEL_AUDIO_PER_CALL[$id]:-}" ]]; then
       declared="${MODEL_AUDIO_PER_CALL[$id]}"
       actual_out="$(jq -r --arg s "$id" '.data[] | select(.id == $s) | .description' <<<"$live" \
@@ -848,14 +705,26 @@ __vllm_normalize_url() {
   u="$(echo "$u" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s|/$||')"
   echo "$u"
 }
+__vllm_probe_url() {
+  local probe; probe="$(__vllm_normalize_url "$1")"
+  echo "${probe//host.docker.internal/localhost}"
+}
+# curl with NODE_API_KEY on stdin, kept out of argv
+__vllm_curl() {
+  local key; key="${NODE_API_KEY:-$(env_get NODE_API_KEY)}"
+  if [[ -n "$key" ]]; then
+    printf 'Authorization: Bearer %s\n' "$key" | curl -H @- "$@"
+  else
+    curl "$@"
+  fi
+}
 __vllm_node_models() {
   local raw="$1" url probe
   url="$(__vllm_normalize_url "$raw")"
   probe="${url//host.docker.internal/localhost}"
-  curl -sf --max-time 5 "${probe}/v1/models" 2>/dev/null | jq -r '.data[]?.id' 2>/dev/null || true
+  __vllm_curl -sf --max-time 5 "${probe}/v1/models" 2>/dev/null | jq -r '.data[]?.id' 2>/dev/null || true
 }
-# "<URL>\t<served-model-name>" per line for every reachable URL in the csv,
-# deduplicated
+# "<URL>\t<served-model-name>" per line for each reachable URL in the csv
 vllm_union_node_models() {
   local urls_csv="$1"
   [[ -n "$urls_csv" ]] || return 0
@@ -877,23 +746,14 @@ vllm_union_node_models() {
   done
 }
 
-# State of one URL:
-#   0 = ready   (/v1/models 200 with at least one model)
-#   1 = loading (HTTP answers but not ready: 503, empty model list)
-#   2 = dead    (TCP refused / DNS failure)
+# URL state: 0 ready (/health 200), 1 loading, 2 unreachable
 __vllm_one_state() {
-  local raw="$1" probe code body
-  probe="$(__vllm_normalize_url "$raw")"
-  probe="${probe//host.docker.internal/localhost}"
+  local probe code
+  probe="$(__vllm_probe_url "$1")"
   code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 8 \
-            "${probe}/v1/models" 2>/dev/null || true)"
+            "${probe}/health" 2>/dev/null || true)"
   case "$code" in
-    200)
-      body="$(curl -sf --max-time 5 "${probe}/v1/models" 2>/dev/null \
-              | jq -r '.data[]?.id' 2>/dev/null)"
-      [[ -n "$body" ]] && return 0
-      return 1
-      ;;
+    200)      return 0 ;;
     "" | 000) return 2 ;;
     *)        return 1 ;;
   esac
@@ -905,7 +765,7 @@ vllm_discover_max_len() {
   probe="$(__vllm_normalize_url "$raw")"
   probe="${probe//host.docker.internal/localhost}"
   for _ in 1 2 3; do
-    len="$(curl -sf --max-time 5 "${probe}/v1/models" 2>/dev/null \
+    len="$(__vllm_curl -sf --max-time 5 "${probe}/v1/models" 2>/dev/null \
             | jq -r '.data[0].max_model_len // empty' 2>/dev/null)"
     if [[ -n "$len" && "$len" =~ ^[0-9]+$ ]]; then
       echo "$len"; return 0
@@ -915,19 +775,15 @@ vllm_discover_max_len() {
   return 1
 }
 
-# What a running vLLM says about itself, one probe each (empty when unreachable or unsaid)
-__vllm_probe_url() {
-  local probe; probe="$(__vllm_normalize_url "$1")"
-  echo "${probe//host.docker.internal/localhost}"
-}
-vllm_discover_engine() {  # "vLLM 0.33.0" from /version
+# Self-reported engine facts; empty when unreachable or unsaid
+vllm_discover_engine() {  # "vLLM <version>" from /version
   local v; v="$(curl -sf --max-time 5 "$(__vllm_probe_url "$1")/version" 2>/dev/null \
                 | jq -r '.version // empty' 2>/dev/null)"
   [[ "$v" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]] && echo "vLLM ${v#v}"
   return 0
 }
-vllm_discover_kv_cache() {  # cache_dtype label of vllm:cache_config_info on /metrics; `auto` = unsaid.
-  # Only the exact label: mamba_cache_dtype and mamba_ssm_cache_dtype share the line.
+vllm_discover_kv_cache() {  # cache_dtype of vllm:cache_config_info; `auto` = unsaid
+  # exact label: mamba_*cache_dtype share the line
   local v; v="$(curl -sf --max-time 5 "$(__vllm_probe_url "$1")/metrics" 2>/dev/null \
                 | grep -m1 '^vllm:cache_config_info' \
                 | grep -o '[{,]cache_dtype="[^"]*"' | head -1 | sed 's/^[{,]cache_dtype="\(.*\)"$/\1/')"
@@ -935,129 +791,61 @@ vllm_discover_kv_cache() {  # cache_dtype label of vllm:cache_config_info on /me
   return 0
 }
 
-# URL host → ssh target: the matching user@host from VLLM_NODES, else the host
-__vllm_ssh_target() {
-  local host="$1" csv entry
-  csv="$(env_get VLLM_NODES 2>/dev/null)"
-  local IFS=,
-  for entry in $csv; do
-    entry="${entry// /}"
-    [[ -n "$entry" && "${entry#*@}" == "$host" ]] && { echo "$entry"; return 0; }
-  done
-  echo "$host"
-}
-
-# Container publishing the URL's port:
-#   0 = Up (including "health: starting")
-#   1 = missing / exited / restart loop
-#   2 = unknown (ssh or docker query failed)
-# Local hosts (localhost, loopback, own IP) are queried without ssh
-__vllm_container_state() {
-  local raw="$1" url hostport host port target out h islocal=0 ip
-  url="$(__vllm_normalize_url "$raw")"
-  hostport="${url#http://}"; hostport="${hostport%%/*}"
-  host="${hostport%%:*}"; port="${hostport##*:}"
-  host="${host//host.docker.internal/localhost}"
-  h="${host#*@}"
-  [[ -z "$h" || "$h" == localhost || "$h" == 127.0.0.1 || "$h" == ::1 ]] && islocal=1
-  for ip in $(hostname -I 2>/dev/null); do [[ "$h" == "$ip" ]] && islocal=1; done
-  if (( islocal )); then
-    out="$(sudo -n docker ps --filter "publish=${port}" --format '{{.Status}}' 2>/dev/null)" || return 2
-  else
-    target="$(__vllm_ssh_target "$host")"
-    out="$(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 -o LogLevel=ERROR "$target" \
-            "sudo -n docker ps --filter publish=${port} --format '{{.Status}}'" 2>/dev/null)" || return 2
-  fi
-  [[ -z "$out" ]] && return 1
-  [[ "$out" == Up* ]] && return 0
-  return 1
-}
-
-# Wait until every URL in the csv is ready; progress on stderr
-#   vllm_wait_until_ready "$URL_CSV" "label" [timeout=600] [interval=10] [dead_thresh=3]
-#   rc 0 = all ready; 2 = a container was missing/exited dead_thresh times in a
-#   row; 3 = timeout. vLLM listens only after the weights load, so a TCP
-#   refusal is judged by container state.
+# Wait for /health on every URL: vllm_wait_until_ready <csv> <label> [timeout=600] [interval=10]
+# rc 0 all ready, 3 timeout; progress on stderr
 vllm_wait_until_ready() {
-  local urls_csv="$1" label="$2"
-  local timeout="${3:-600}" interval="${4:-10}" dead_thresh="${5:-3}"
+  local urls_csv="$1" label="$2" timeout="${3:-600}" interval="${4:-10}"
   [[ -n "$urls_csv" ]] || return 0
   local deadline; deadline=$(( $(date +%s) + timeout ))
-  local IFS=, u nu state cstate
+  local IFS=, u nu state
   declare -A __seen=()
-  declare -A __dead=()
   for u in $urls_csv; do
     nu="$(__vllm_normalize_url "$u")"
-    [[ -n "$nu" ]] || continue
-    [[ -n "${__seen[$nu]:-}" ]] && continue
+    [[ -n "$nu" && -z "${__seen[$nu]:-}" ]] || continue
     __seen[$nu]=1
     while :; do
       state=0; __vllm_one_state "$u" || state=$?
-      if (( state == 0 )); then
-        echo "  [ready] ${label}: ${nu}" >&2
-        break
-      fi
-      if (( state == 2 )); then
-        cstate=0; __vllm_container_state "$u" || cstate=$?
-        if (( cstate == 0 )); then
-          __dead[$nu]=0
-          echo "  [load]  ${label}: ${nu} container Up — loading model (port not yet open)" >&2
-        elif (( cstate == 1 )); then
-          __dead[$nu]=$(( ${__dead[$nu]:-0} + 1 ))
-          if (( __dead[$nu] >= dead_thresh )); then
-            echo "  [fail]  ${label}: ${nu} container not started/exited ${dead_thresh} times in a row — vLLM down (check docker logs on the GPU node)" >&2
-            return 2
-          fi
-          echo "  [wait]  ${label}: ${nu} container missing/exited (${__dead[$nu]}/${dead_thresh})" >&2
-        else
-          echo "  [load]  ${label}: ${nu} container state query failed — keep waiting" >&2
-        fi
-      else
-        __dead[$nu]=0
-        echo "  [load]  ${label}: ${nu} loading model…" >&2
-      fi
+      (( state == 0 )) && { echo "  [ready] ${label}: ${nu}" >&2; break; }
       if (( $(date +%s) >= deadline )); then
         echo "  [fail]  ${label}: ${nu} not ready within ${timeout}s" >&2
         return 3
       fi
+      (( state == 2 )) && echo "  [wait]  ${label}: ${nu} not answering" >&2 \
+                       || echo "  [load]  ${label}: ${nu} loading model…" >&2
       sleep "$interval"
     done
   done
   return 0
 }
 
-# scheduler/models.yaml, read once through the scheduler: CATALOG_IDS in file
-# order, CATALOG_<field>[id] per model
+# kloudllm/models.yaml, read once: CATALOG_IDS in file order, CATALOG_<field>[id]
 CATALOG_IDS=()
-declare -gA CATALOG_API=() CATALOG_PREFIX=() CATALOG_OR=() CATALOG_TIMEOUT=() \
-  CATALOG_MAX_INFLIGHT=() CATALOG_PRESENCE=() CATALOG_TEMPERATURE=()
+declare -gA CATALOG_API=() CATALOG_OR=() CATALOG_TIMEOUT=() CATALOG_MAX_INFLIGHT=() \
+  CATALOG_PRESENCE=() CATALOG_TEMPERATURE=() CATALOG_EDITS=()
 load_model_catalog() {
   (( ${#CATALOG_IDS[@]} )) && return 0
-  local rows id api prefix or tmo cap pres temp
-  rows="$(cd "$__PROJECT_DIR" && python3 -m scheduler catalog)" \
-    || { err "scheduler/models.yaml unreadable — python3 with PyYAML required"; return 1; }
-  while IFS=$'\t' read -r id api prefix or tmo cap pres temp; do
-    [[ "$pres" == - ]] && pres=""
-    [[ "$temp" == - ]] && temp=""
+  local rows id api or tmo cap pres temp repo dir runner edits
+  rows="$(cd "$__PROJECT_DIR" && python3 -m kloudllm catalog)" \
+    || { err "kloudllm/models.yaml unreadable — python3 with PyYAML required"; return 1; }
+  while IFS=$'\t' read -r id api or tmo cap pres temp repo dir runner edits; do
     [[ -n "$id" ]] || continue
     CATALOG_IDS+=("$id")
     CATALOG_API[$id]="$api"
-    CATALOG_PREFIX[$id]="$prefix"
     CATALOG_OR[$id]="${or/#-/}"
     CATALOG_TIMEOUT[$id]="${tmo/#-/}"
     CATALOG_MAX_INFLIGHT[$id]="$cap"
-    CATALOG_PRESENCE[$id]="$pres"
-    CATALOG_TEMPERATURE[$id]="$temp"
+    CATALOG_PRESENCE[$id]="${pres/#-/}"
+    CATALOG_TEMPERATURE[$id]="${temp/#-/}"
+    CATALOG_EDITS[$id]="${edits/#-/}"
   done <<<"$rows"
 }
 
-# Local models and where they are served, from VLLM_ENDPOINTS (hand-run; "id=url"
-# as given, a bare URL by the names its /v1/models lists), VLLM_PLACED (the
-# scheduler's, "id=url").
-# LOCAL_IDS: catalogue order, then models only the endpoint lists name;
-# LOCAL_URLS[id] a CSV; LOCAL_SERVED["id url"] vLLM's name for it on that server.
+# Local models from NODE_[IMAGE_]ENDPOINTS (nodes.yaml) and VLLM_/IMAGE_ENDPOINTS
+# (manual; "id=url", or a bare URL expanded via /v1/models).
+# LOCAL_IDS: catalogue order, then uncatalogued ids; LOCAL_URLS[id]: CSV;
+# LOCAL_SERVED["id url"]: served name; LOCAL_IMAGE[id]: from an image list
 LOCAL_IDS=()
-declare -gA LOCAL_URLS=() LOCAL_SERVED=()
+declare -gA LOCAL_URLS=() LOCAL_SERVED=() LOCAL_IMAGE=()
 __local_add() {  # $1=id  $2=url  $3=served name
   local id="$1" url
   url="$(__vllm_normalize_url "$2")"
@@ -1067,34 +855,40 @@ __local_add() {  # $1=id  $2=url  $3=served name
   [[ ",${LOCAL_URLS[$id]}," == *",${url},"* ]] && return 0
   LOCAL_URLS[$id]="${LOCAL_URLS[$id]:+${LOCAL_URLS[$id]},}${url}"
 }
-# vLLM's name for model $1 on server $2
+# Served name of model $1 at $2
 local_served_at() { echo "${LOCAL_SERVED["$1 $(__vllm_normalize_url "$2")"]:-local/$1}"; }
-# Model id for a served name: without local/, else its last path segment
+# Model id of a served name: last path segment, local/ stripped
 __local_id() { local n="${1#local/}"; echo "${n##*/}"; }
 resolve_local_models() {
   load_model_catalog || return 1
-  LOCAL_IDS=(); LOCAL_URLS=(); LOCAL_SERVED=()
-  local item id url served names extra=() IFS=, listed
-  listed="$(env_get VLLM_ENDPOINTS),$(env_get VLLM_PLACED)"
+  LOCAL_IDS=(); LOCAL_URLS=(); LOCAL_SERVED=(); LOCAL_IMAGE=()
+  local item id url served names extra=() IFS=, listed image
+  # "i:" marks image endpoints
+  listed="$(env_get NODE_ENDPOINTS),$(env_get VLLM_ENDPOINTS)"
+  image="$(env_get NODE_IMAGE_ENDPOINTS),$(env_get IMAGE_ENDPOINTS)"
+  for item in $image; do
+    [[ -n "${item//[[:space:]]/}" ]] && listed+=",i:${item}"
+  done
   for item in $listed; do
     item="${item//[[:space:]]/}"
     [[ -n "$item" ]] || continue
+    image=""; [[ "$item" == i:* ]] && { image=1; item="${item#i:}"; }
     if [[ "$item" == *=* ]]; then
       id="${item%%=*}"; id="${id#local/}"; url="${item#*=}"
-      # The listed name when the server answers; local/<id> otherwise
+      # served name when the server answers, else local/<id>
       served="$(IFS=$'\n'; for n in $(__vllm_node_models "$url"); do
                   [[ "$(__local_id "$n")" == "$id" || "$(__local_id "${n,,}")" == "${id,,}" ]] && { echo "$n"; break; }
                 done)"
       __local_add "$id" "$url" "$served"
-      extra+=("$id")
+      extra+=("$id"); [[ -n "$image" ]] && LOCAL_IMAGE[$id]=1
     else
       names="$(__vllm_node_models "$item")"
-      [[ -n "$names" ]] || { warn "vllm unreachable, skipped: ${item} (name it as id=url to register it anyway)"; continue; }
+      [[ -n "$names" ]] || { warn "model server unreachable, skipped: ${item} (name it as id=url to register it anyway)"; continue; }
       while IFS= read -r served; do
         [[ -n "$served" ]] || continue
         id="$(__local_id "$served")"
         __local_add "$id" "$item" "$served"
-        extra+=("$id")
+        extra+=("$id"); [[ -n "$image" ]] && LOCAL_IMAGE[$id]=1
       done <<<"$names"
     fi
   done
@@ -1108,10 +902,14 @@ resolve_local_models() {
   return 0
 }
 
-# Route a local model registers under: its catalogue api, chat when unlisted
-local_api() { echo "${CATALOG_API[$1]:-chat}"; }
+# Route of a local model: catalogue api, else image or chat by endpoint list
+local_api() {
+  local api="${CATALOG_API[$1]:-}"
+  [[ -n "$api" ]] || { [[ -n "${LOCAL_IMAGE[$1]:-}" ]] && api=image || api=chat; }
+  echo "$api"
+}
 
-# LiteLLM team allowlist: every chat model gen-litellm-config.sh registers
+# Chat models gen-litellm-config.sh registers (team allowlist)
 litellm_chat_models_csv() {
   resolve_local_models >/dev/null || return 1
   local out=() m
@@ -1124,31 +922,47 @@ litellm_chat_models_csv() {
       done
     done
   fi
-  # Same routes as gen-litellm-config.sh emit_brain
+  # local/<id> where served; OpenRouter twin with a key
   for m in "${CATALOG_IDS[@]}"; do
     [[ "${CATALOG_API[$m]}" == chat ]] || continue
-    if [[ -n "${LOCAL_URLS[$m]:-}" ]]; then
-      out+=("local/$m" "strict-local/$m")
-    elif has_openrouter && [[ -n "${CATALOG_OR[$m]}" ]]; then
+    [[ -n "${LOCAL_URLS[$m]:-}" ]] && out+=("local/$m")
+    if has_openrouter && [[ -n "${CATALOG_OR[$m]}" ]]; then
       out+=("${CATALOG_OR[$m]}")
     fi
   done
   for m in "${LOCAL_IDS[@]}"; do
-    [[ -z "${CATALOG_API[$m]:-}" ]] && out+=("local/$m" "strict-local/$m")
+    [[ -z "${CATALOG_API[$m]:-}" ]] && out+=("local/$m")
   done
   local IFS=,
   echo "${out[*]:-}"
 }
 
+# Every model the generated config registers: chat, local non-chat, OpenRouter image/audio
+litellm_models_csv() {
+  local chat m out=()
+  resolve_local_models >/dev/null || return 1
+  chat="$(litellm_chat_models_csv)" || return 1
+  [[ -n "$chat" ]] && out+=("$chat")
+  for m in "${LOCAL_IDS[@]}"; do
+    [[ -n "${CATALOG_API[$m]:-}" && "${CATALOG_API[$m]}" != chat ]] && out+=("local/$m")
+  done
+  if has_openrouter; then
+    for m in "${OR_IMAGE_MODELS[@]}" "${OR_AUDIO_MODELS[@]}"; do
+      or_model_excluded "$m" || out+=("$m")
+    done
+  fi
+  local IFS=,
+  echo "${out[*]:-}"
+}
+
 LITELLM_MASTER_KEY="${LITELLM_MASTER_KEY:-$(env_get LITELLM_MASTER_KEY)}"
-# LITELLM_URL: shell env, then .env, then the gateway; container hostnames
-# rewritten for host-side calls
+# LITELLM_URL: shell env, .env, then the gateway; container hostnames rewritten for the host
 LITELLM_URL="${LITELLM_URL:-$(env_get LITELLM_URL)}"
 __gateway_port="$(env_get GATEWAY_PORT)"
 LITELLM_URL="${LITELLM_URL:-http://localhost:${__gateway_port:-8080}/litellm}"
 LITELLM_URL="${LITELLM_URL//host.docker.internal/localhost}"
 LITELLM_URL="${LITELLM_URL//\/\/litellm:/\/\/localhost:}"
-DATA_DIR="${__PROJECT_DIR}/data/ledger"
+DATA_DIR="${KLOUDLLM_LEDGER_DIR:-${__PROJECT_DIR}/data/ledger}"
 
 __litellm_call() {
   local method="$1" endpoint="$2" payload="${3:-}"
@@ -1157,7 +971,6 @@ __litellm_call() {
   [[ -n "$payload" ]] && args+=(-H "Content-Type: application/json" -d "$payload")
   local resp; resp=$(curl "${args[@]}")
   local code; code=$(echo "$resp" | tail -1)
-  # Body: every line but the status code (portable)
   local body; body=$(echo "$resp" | sed '$d')
   if (( code < 200 || code >= 300 )); then
     echo "ERROR [HTTP $code]: $body" >&2; return 1
@@ -1180,11 +993,7 @@ team_id_by_alias() {
 
 # ───────────────────────── multi-node dispatch ─────────────────────────
 
-# Repository path on a remote node, relative to the login user's $HOME
-KLOUDCHAT_REMOTE_DIR="${KLOUDCHAT_REMOTE_DIR:-KloudChat-LLM}"
-
-# Whether a VLLM_NODES target is this host: localhost, loopback, $HOSTNAME, the
-# short hostname, a local IPv4 address, or a name resolving to one
+# SSH target is this host (loopback, hostname, local IPv4, or a name resolving to one)
 is_local_host() {
   local target="${1#*@}"
   [[ -z "$target" ]] && return 1
@@ -1206,53 +1015,48 @@ is_local_host() {
   return 1
 }
 
-# CSV → one item per line, trimmed of whitespace and quotes
-csv_split() {
-  local IFS=, s
-  for s in $1; do
-    s="$(echo "$s" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//')"
-    [[ -n "$s" ]] && echo "$s"
-  done
-}
-
-# Repo to a node, minus runtime data and .env (per node; rsync_push_env_if_absent)
+# Repo to a node ($1 host, $2 dir), minus runtime data, secrets and node-owned files
 rsync_push() {
-  local host="$1"
-  echo "  → rsync to ${host}:${KLOUDCHAT_REMOTE_DIR}/"
+  local host="$1" dir="$2"
+  echo "  → rsync to ${host}:${dir}/"
   rsync -az --delete \
     --exclude='.git/' \
     --exclude='.env' \
     --exclude='.env.bak*' \
     --exclude='data/' \
-    --exclude='services/searxng/settings.yml' \
+    --exclude='nodes.yaml' \
+    --exclude='compose.node.yml' \
+    --exclude='compose.check.yml' \
+    --exclude='services/litellm/config.yaml' \
     --exclude='__pycache__/' \
     --exclude='*.pyc' \
     --exclude='.venv/' \
-    --rsync-path="mkdir -p '${KLOUDCHAT_REMOTE_DIR}' && rsync" \
-    "${__PROJECT_DIR}/" "${host}:${KLOUDCHAT_REMOTE_DIR}/"
+    --rsync-path="mkdir -p '${dir}' && rsync" \
+    "${__PROJECT_DIR}/" "${host}:${dir}/"
 }
 
-# Keys a GPU node reads; the orchestrator's other secrets stay off the node
-NODE_ENV_KEY_RE='^(VLLM_|HF_|KLOUDCHAT_IMAGE_|WHISPER_|GPU_EXPORTER_)[A-Z0-9_]*='
+# Orchestrator .env keys a GPU node gets
+NODE_ENV_KEY_RE='^(HF_TOKEN|KLOUDLLM_IMAGE_[A-Z0-9_]*|GPU_EXPORTER_PORT)='
 
-# Seed a node's .env only when absent; the scheduler owns it afterwards
+# Seed a node's .env when absent ($1 host, $2 dir, $3 models_root)
 rsync_push_env_if_absent() {
-  local host="$1" tmp rc=0
-  if ssh_run "$host" "test -f .env" 2>/dev/null; then
-    echo "  → ${host}: .env exists, keeping node-local overrides"
+  local host="$1" dir="$2" root="$3" tmp rc=0
+  if ssh_run "$host" "$dir" "test -f .env" 2>/dev/null; then
+    echo "  → ${host}: .env exists, keeping node-local settings"
     return 0
   fi
-  echo "  → ${host}: seeding .env (none present; GPU keys only)"
+  echo "  → ${host}: seeding .env (none present)"
   tmp="$(umask 077; mktemp)"
   grep -E "$NODE_ENV_KEY_RE" "${__PROJECT_DIR}/.env" > "$tmp" || true
-  rsync -az --chmod=F600 "$tmp" "${host}:${KLOUDCHAT_REMOTE_DIR}/.env" || rc=$?
+  echo "VLLM_MODELS_ROOT=${root}" >> "$tmp"
+  rsync -az --chmod=F600 --rsync-path="mkdir -p '${dir}' && rsync" "$tmp" "${host}:${dir}/.env" || rc=$?
   rm -f "$tmp"
   return "$rc"
 }
 
-# ssh, cd into the repo, run; -n leaves the caller's stdin alone (while-read loops)
+# Run in the node's copy ($2); -n keeps the caller's stdin
 ssh_run() {
-  local host="$1"; shift
+  local host="$1" dir="$2"; shift 2
   ssh -n -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 "$host" \
-    "set -e; cd '${KLOUDCHAT_REMOTE_DIR}' && $*"
+    "set -e; cd '${dir}' && $*"
 }

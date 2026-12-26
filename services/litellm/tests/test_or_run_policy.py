@@ -130,7 +130,7 @@ def _fixtures(tmp_path: Path) -> dict[str, str]:
     zdr = tmp_path / "zdr.json"
     zdr.write_text(json.dumps(_zdr(("Wafer", "wafer/fp8", "Kimi K3"),
                                    ("Anthropic", "anthropic", "Claude Sonnet 5.5"))))
-    return {"KC_FAKE_OR_ENDPOINTS_DIR": str(d), "KC_FAKE_OR_ZDR": str(zdr)}
+    return {"KLOUDLLM_FAKE_OR_ENDPOINTS_DIR": str(d), "KLOUDLLM_FAKE_OR_ZDR": str(zdr)}
 
 
 def _models(tmp_path: Path, env_values: dict[str, str]):
@@ -145,7 +145,7 @@ def test_the_default_changes_nothing(tmp_path: Path) -> None:
     kimi = by_name["moonshotai/kimi-k3"]
     assert "extra_body" not in kimi["litellm_params"]
     assert kimi["litellm_params"]["model"].endswith(":floor")
-    assert not any(k in kimi["model_info"] for k in ("kchat_run_policy", "kchat_zdr"))
+    assert not any(k in kimi["model_info"] for k in ("kloudllm_run_policy", "kloudllm_zdr"))
     assert "z-ai/glm-5.3" in by_name
 
 
@@ -157,8 +157,8 @@ def test_strict_policy_filters_open_weight_models_and_leaves_closed_ones(tmp_pat
     assert "unknown" not in provider["quantizations"] and "order" not in provider
     # the cheapest-first sort still applies among the endpoints the filter lets through
     assert kimi["litellm_params"]["model"].endswith(":floor")
-    assert kimi["model_info"]["kchat_run_policy"] == "open_weight_strict"
-    assert kimi["model_info"]["kchat_quantization"] == "fp8" and kimi["model_info"]["kchat_zdr"] is True
+    assert kimi["model_info"]["kloudllm_run_policy"] == "open_weight_strict"
+    assert kimi["model_info"]["kloudllm_quantization"] == "fp8" and kimi["model_info"]["kloudllm_zdr"] is True
     assert "z-ai/glm-5.3" not in by_name
     assert "z-ai/glm-5.3 (no endpoint with disclosed quantization and ZDR)" in result.stderr
     assert "extra_body" not in by_name["anthropic/claude-sonnet-5.5"]["litellm_params"]
@@ -171,8 +171,8 @@ def test_a_pin_names_the_provider_and_drops_the_price_sort(tmp_path: Path) -> No
     assert kimi["litellm_params"]["extra_body"]["provider"]["order"] == ["Wafer"]
     assert kimi["litellm_params"]["extra_body"]["provider"]["allow_fallbacks"] is False
     assert not kimi["litellm_params"]["model"].endswith(":floor")
-    assert kimi["model_info"]["kchat_provider_pinned"] == "Wafer"
-    assert kimi["model_info"]["kchat_quantization"] == "fp8"
+    assert kimi["model_info"]["kloudllm_provider_pinned"] == "Wafer"
+    assert kimi["model_info"]["kloudllm_quantization"] == "fp8"
 
 
 def test_an_ineligible_pin_is_ignored_with_a_warning(tmp_path: Path) -> None:
@@ -188,15 +188,15 @@ def test_a_closed_model_pin_with_policy_off(tmp_path: Path) -> None:
     sonnet = by_name["anthropic/claude-sonnet-5.5"]
     assert sonnet["litellm_params"]["extra_body"]["provider"] == {
         "order": ["Anthropic"], "allow_fallbacks": False}
-    assert sonnet["model_info"]["kchat_provider_pinned"] == "Anthropic"
-    assert sonnet["model_info"]["kchat_zdr"] is True
+    assert sonnet["model_info"]["kloudllm_provider_pinned"] == "Anthropic"
+    assert sonnet["model_info"]["kloudllm_zdr"] is True
     assert "extra_body" not in by_name["moonshotai/kimi-k3"]["litellm_params"]
 
 
 def test_zdr_only_asks_for_zdr_and_leaves_out_models_without_it(tmp_path: Path) -> None:
     by_name, result = _models(tmp_path, {"OR_ZDR_ONLY": "1"})
     assert by_name["anthropic/claude-sonnet-5.5"]["litellm_params"]["extra_body"]["provider"] == {"zdr": True}
-    assert by_name["anthropic/claude-sonnet-5.5"]["model_info"]["kchat_zdr"] is True
+    assert by_name["anthropic/claude-sonnet-5.5"]["model_info"]["kloudllm_zdr"] is True
     assert "anthropic/claude-fable-5.2" not in by_name
     assert "anthropic/claude-fable-5.2 (no ZDR endpoint)" in result.stderr
     assert "run policy left out" in result.stderr
@@ -209,19 +209,15 @@ def test_zdr_only_is_off_unless_one(tmp_path: Path, value: str) -> None:
 
 
 def test_a_self_hosted_model_declares_how_it_runs(tmp_path: Path) -> None:
-    """Engine and KV cache are read from the server; the weights' quantization is declared."""
-    result, _ = _run_generator(
-        tmp_path, with_vllm=True, with_openrouter=False,
-        env_values={"KC_QWEN27B_QUANTIZATION": "NVFP4", "KC_QWEN27B_KV_CACHE": "bf16"},
-    )
+    """Engine and KV cache are the server's own answer; nothing is declared by hand."""
+    result, _ = _run_generator(tmp_path, with_vllm=True, with_openrouter=False)
     models, _ = _parse_dry_run(result.stdout)
     for m in models:
-        if m["model_name"] in ("local/qwen3.8-27b", "strict-local/qwen3.8-27b"):
+        if m["model_name"] == "local/qwen3.8-27b":
             info = m["model_info"]
-            assert info["kchat_quantization"] == "NVFP4"
-            # the server's own answer beats the declaration
-            assert info["kchat_kv_cache"] == "fp8"
-            assert info["kchat_engine"] == "vLLM 0.33.0"
+            assert "kloudllm_quantization" not in info
+            assert info["kloudllm_kv_cache"] == "fp8"
+            assert info["kloudllm_engine"] == "vLLM 0.33.0"
             break
     else:
         raise AssertionError("no local qwen3.8-27b entry")
@@ -231,7 +227,7 @@ def test_nothing_is_declared_when_nothing_is_known(tmp_path: Path) -> None:
     result, _ = _run_generator(tmp_path, with_vllm=False, with_openrouter=False,
                                include_all_classes=False)
     models, _ = _parse_dry_run(result.stdout)
-    assert not any("kchat_quantization" in m["model_info"] for m in models)
+    assert not any("kloudllm_quantization" in m["model_info"] for m in models)
 
 
 def _script(tmp_path: Path, *args: str) -> str:
@@ -247,8 +243,8 @@ def _script(tmp_path: Path, *args: str) -> str:
                                               {"id": "moonshotai/kimi-k3:free"}]}))
     import os
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
-           "KLOUDCHAT_ENV_FILE": str(tmp_path / "none.env"),
-           "KC_FAKE_OR_CATALOGUE": str(catalogue), **_fixtures(tmp_path)}
+           "KLOUDLLM_ENV_FILE": str(tmp_path / "none.env"),
+           "KLOUDLLM_FAKE_OR_CATALOGUE": str(catalogue), **_fixtures(tmp_path)}
     done = subprocess.run([BASH, str(ROOT / "scripts" / "or-endpoints.sh"), *args], env=env,
                           cwd=ROOT, text=True, capture_output=True, check=False)
     assert done.returncode == 0, done.stderr

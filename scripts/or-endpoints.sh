@@ -22,10 +22,9 @@ done
 command -v jq >/dev/null || { err "jq is required"; exit 1; }
 (( SUMMARY )) || (( ${#PATTERNS[@]} )) || { err "give a model glob (e.g. 'moonshotai/*') or --summary"; exit 2; }
 
-W="$(mktemp -d -t kc-or-endpoints.XXXXXX)"; export KC_OR_WORK="$W"; trap 'rm -rf "$W"' EXIT
+W="$(mktemp -d -t kloudllm-or-endpoints.XXXXXX)"; export KLOUDLLM_OR_WORK="$W"; trap 'rm -rf "$W"' EXIT
 zdr="$(or_zdr_file)" || { err "could not read /api/v1/endpoints/zdr"; exit 1; }
 
-# Slugs to show
 slugs=()
 if (( SUMMARY )); then
   for prov in "${OR_PROVIDERS[@]}"; do

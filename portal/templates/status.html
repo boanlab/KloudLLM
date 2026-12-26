@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}상태 · {{ site }}{% endblock %}
+{% block body %}
+<section class="hero">
+  <h1>상태</h1>
+  <p><span class="sub" id="updated"></span></p>
+  <p class="legend">
+    <span class="st ok"><i class="dot"></i>정상</span>
+    <span class="st busy"><i class="dot"></i>바쁨</span>
+    <span class="st saturated"><i class="dot"></i>포화 (429)</span>
+    <span class="st down"><i class="dot"></i>중지</span>
+  </p>
+</section>
+<p class="warn" id="status-error" hidden></p>
+
+<h2>로컬 모델</h2>
+<table class="models" id="status-models">
+  <thead><tr><th>모델</th><th>상태</th><th class="num">처리 중</th><th class="num">대기</th><th class="num">KV 캐시</th><th>서버</th></tr></thead>
+  <tbody><tr><td colspan="6" class="empty">불러오는 중…</td></tr></tbody>
+</table>
+
+<h2>GPU 노드</h2>
+<div class="nodes" id="nodes"><p class="empty">불러오는 중…</p></div>
+{% endblock %}

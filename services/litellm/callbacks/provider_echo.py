@@ -1,14 +1,9 @@
-"""Provider echo: pass the provider that answered through LiteLLM's streaming responses.
+"""Provider echo: keep OpenRouter's `provider` field in streamed chunks.
 
-OpenRouter names the provider that served a request in a top-level `provider` field of
-every response and stream chunk. LiteLLM's OpenRouter stream parser rebuilds each chunk and
-drops it, so a client streaming through the proxy cannot tell which provider answered (the
-non-streaming response keeps it). This module patches the parser to carry the field over;
-KloudChat reads `provider` from the chunks to show the answer's provider in 「이번 답」.
-
-Loaded as a callback (`callbacks.provider_echo.echo_instance`) so every worker applies it at
-start-up. If LiteLLM's internals move, the patch is skipped with a warning and nothing else
-changes.
+LiteLLM's OpenRouter stream parser rebuilds each chunk and drops the field
+(non-streaming responses keep it); this patches the parser to carry it over.
+Applied at callback construction in every worker; skipped with a warning if
+LiteLLM's internals move.
 """
 from __future__ import annotations
 
@@ -19,7 +14,7 @@ from litellm.integrations.custom_logger import CustomLogger
 
 log = logging.getLogger("litellm-provider-echo")
 
-_PATCHED = "_kchat_provider_echo"
+_PATCHED = "_kloudllm_provider_echo"
 
 
 def apply() -> bool:

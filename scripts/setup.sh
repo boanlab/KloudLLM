@@ -1,15 +1,27 @@
 #!/usr/bin/env bash
 # Usage: setup.sh <role> [options]
 #
-# Prerequisite: create .env with ./scripts/gen-env.sh and fill in the keys.
-# At least one of OPENROUTER_API_KEY or a reachable vLLM node is required.
+# Prerequisite: create .env with ./scripts/gen-env.sh and fill in the keys, and
+# describe the GPU nodes in nodes.yaml (copy nodes.example.yaml).
+# At least one of OPENROUTER_API_KEY or a GPU node is required.
 #
 # Roles
-#   all [--build]           install GPU nodes -> place models -> start stack -> print URLs
-#   vllm                    run install-vllm.sh on every node in VLLM_NODES
-#   scheduler <subcommand>  forwarded to python3 -m scheduler {inventory|plan|apply}
-#   up [--build]            start the backend stack (gateway, tools, LiteLLM)
-#   urls                    print the addresses for the UI admin screen
+#   all [--build]           GPU nodes: install, download, apply; then the stack
+#   up [--build]            start the stack here (gateway, LiteLLM, metrics)
+#   nodes <command> [...]   the GPU nodes in nodes.yaml:
+#     install [--node <n>] [node.sh install options]
+#                           vLLM and vllm-omni images, gpu-exporter, on each node
+#     download [--node <n>] [<id>... | --all]
+#                           weights; default: the models nodes.yaml puts there
+#     check | render | apply | endpoints | list | catalog [...]
+#                           python3 -m kloudllm <command> (see --help); apply
+#                           also regenerates the LiteLLM config and restarts it
+#     status | exporter up|down [--node <n>]
+#                           scripts/node.sh on each node
+#     logs --node <n> [name]
+#                           follow one node's logs
+#   config                  regenerate services/litellm/config.yaml, restart LiteLLM if it changed
+#   urls                    the addresses to give clients
 #   stop | start            stop / resume containers, data preserved
 #   clean                   DESTRUCTIVE — remove containers and runtime data
 #
@@ -18,14 +30,11 @@
 #                           the published ones
 #
 # Environment
-#   KLOUDCHAT_SKIP_SCHEDULER=1           skip placement in `all` (you manage VLLM_ENDPOINTS)
-#   KLOUDCHAT_REMOTE_DIR                 repository path on remote nodes (default: KloudChat-LLM)
-#   KLOUDCHAT_VLLM_WAIT_TIMEOUT          vLLM readiness deadline, s (default 1200)
-#   KLOUDCHAT_VLLM_WAIT_INTERVAL         vLLM probe interval, s (default 10)
-#   KLOUDCHAT_SERVICE_WAIT               capability readiness deadline, s (default 180)
-#   KLOUDCHAT_SCHEDULER_NO_AUTOINSTALL=1 no apt install of PyYAML
-#   YES=1                                skip the clean confirmation
-#   KLOUDCHAT_DISPATCHED=1               internal — marks a worker that arrived over SSH
+#   KLOUDLLM_NODES_FILE           nodes file (default ./nodes.yaml)
+#   KLOUDLLM_VLLM_WAIT_TIMEOUT    vLLM readiness deadline before config generation, s (default 1200)
+#   KLOUDLLM_VLLM_WAIT_INTERVAL   vLLM probe interval, s (default 10)
+#   KLOUDLLM_NO_AUTOINSTALL=1     no apt install of PyYAML
+#   YES=1                         skip confirmations (clean, apply)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,24 +43,31 @@ cd "$PROJECT_DIR"
 source "${SCRIPT_DIR}/lib.sh"
 
 GATEWAY_PORT="$(env_get GATEWAY_PORT)"; GATEWAY_PORT="${GATEWAY_PORT:-8080}"
-
-# HTTP status of a GET through the gateway; /tools/* carries X-Tools-Key, fed
-# to curl on a pipe so the key never appears in argv
-gateway_code() {
-  local url="$1"
-  if [[ "$url" == */tools/* ]]; then
-    printf 'X-Tools-Key: %s\n' "$(env_get TOOLS_GATEWAY_KEY)" \
-      | curl -s -o /dev/null -w '%{http_code}' --max-time 3 -H @- "$url" 2>/dev/null || echo 000
-  else
-    curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$url" 2>/dev/null || echo 000
-  fi
-}
+NODES_FILE="${KLOUDLLM_NODES_FILE:-${PROJECT_DIR}/nodes.yaml}"
+export KLOUDLLM_NODES_FILE="$NODES_FILE"
 
 BUILD_LOCAL=0
 
 usage() { sed -n '2,/^[^#]/p' "$0" | sed -n 's/^# \{0,1\}//p'; }
 
 # ───────────────────────── shared steps ─────────────────────────
+
+# PyYAML, the kloudllm package's only dependency
+ensure_python_deps() {
+  command -v python3 &>/dev/null || { err "python3 not found"; return 1; }
+  python3 -c "import yaml" 2>/dev/null && return 0
+  if [[ "${KLOUDLLM_NO_AUTOINSTALL:-0}" == "1" ]] || ! command -v apt-get &>/dev/null; then
+    err "PyYAML is missing — sudo apt install python3-yaml (or pip install pyyaml)"
+    return 1
+  fi
+  hdr "Installing python3-yaml (apt)"
+  sudo apt-get install -y python3-yaml || { err "installation failed"; return 1; }
+  ok "installed"
+}
+
+kloudllm_py() { ensure_python_deps && python3 -m kloudllm "$@"; }
+
+have_nodes() { [[ -f "$NODES_FILE" ]]; }
 
 step_env_check() {
   hdr "0. Environment"
@@ -68,79 +84,49 @@ step_env_validate() {
   hdr "1. .env"
   [[ -f .env ]] || { err ".env not found — run ./scripts/gen-env.sh first"; exit 1; }
 
-  local vllm_urls; vllm_urls="$(vllm_urls_csv)"
   if has_openrouter; then
     ok "OPENROUTER_API_KEY is set"
-  elif [[ -n "$vllm_urls" || -n "$(env_get VLLM_NODES)" ]]; then
-    ok "vLLM nodes present (local only, no OpenRouter)"
+  elif have_nodes || [[ -n "$(vllm_urls_csv)" ]]; then
+    ok "GPU nodes present (local only, no OpenRouter)"
   else
-    err "neither OPENROUTER_API_KEY nor a vLLM node — one of them is required"; exit 1
+    err "neither OPENROUTER_API_KEY nor a GPU node (nodes.yaml, VLLM_ENDPOINTS) — one of them is required"; exit 1
   fi
 
-  local required=(LITELLM_MASTER_KEY LITELLM_DB_PASSWORD CODE_INTERPRETER_API_KEY CODE_INTERPRETER_MINIO_PASSWORD SCRAPER_API_KEY TOOLS_GATEWAY_KEY)
-  # index-db refuses to start without its password
-  [[ ",$(env_get COMPOSE_PROFILES)," == *",index,"* ]] && required+=(INDEX_DB_PASSWORD)
-
-  local missing=()
-  local key
+  local required=(LITELLM_MASTER_KEY LITELLM_DB_PASSWORD METRICS_KEY NODE_API_KEY) missing=() key
   for key in "${required[@]}"; do
     [[ -z "$(env_get "$key")" || "$(env_get "$key")" == change-me-* ]] && missing+=("$key")
   done
   (( ${#missing[@]} )) && { err "unfilled secrets: ${missing[*]} — ./scripts/gen-env.sh --fill"; exit 1; }
-  # The gateway denies every /tools request with a shorter key
-  local tools_key; tools_key="$(env_get TOOLS_GATEWAY_KEY)"
-  [[ ${#tools_key} -ge 32 && "$tools_key" =~ ^[A-Za-z0-9]+$ ]] \
-    || { err "TOOLS_GATEWAY_KEY must be 32+ alphanumeric characters — openssl rand -hex 32"; exit 1; }
+  # gateway rejects shorter /metrics keys
+  local metrics_key; metrics_key="$(env_get METRICS_KEY)"
+  [[ ${#metrics_key} -ge 32 && "$metrics_key" =~ ^[A-Za-z0-9]+$ ]] \
+    || { err "METRICS_KEY must be 32+ alphanumeric characters — openssl rand -hex 32"; exit 1; }
   ok "secrets are set"
 }
 
-# Every vLLM URL in .env: VLLM_ENDPOINTS and VLLM_PLACED, id= dropped
+# Every vLLM URL in .env, id= dropped
 vllm_urls_csv() {
-  awk '/^(VLLM_ENDPOINTS|VLLM_PLACED)=/ { sub(/^[^=]*=/, ""); print }' .env 2>/dev/null \
+  awk '/^(NODE_ENDPOINTS|NODE_IMAGE_ENDPOINTS|VLLM_ENDPOINTS|IMAGE_ENDPOINTS)=/ { sub(/^[^=]*=/, ""); print }' .env 2>/dev/null \
     | tr ',' '\n' | sed 's/^[[:space:]]*//; s/^[^=]*=//; /^$/d' | paste -sd, -
 }
 
-# gen-litellm-config.sh reads each backend's context from /v1/models (32K
-# fallback), so the backends come first
+# Servers first: gen-litellm-config.sh reads each context from /v1/models
 step_wait_vllm() {
   local csv; csv="$(vllm_urls_csv)"
   [[ -n "$csv" ]] || return 0
-  hdr "2a. Waiting for vLLM"
-  local timeout="${KLOUDCHAT_VLLM_WAIT_TIMEOUT:-1200}"
-  local interval="${KLOUDCHAT_VLLM_WAIT_INTERVAL:-10}"
+  hdr "2a. Waiting for the GPU nodes"
+  local timeout="${KLOUDLLM_VLLM_WAIT_TIMEOUT:-1200}"
+  local interval="${KLOUDLLM_VLLM_WAIT_INTERVAL:-10}"
   local rc=0
-  vllm_wait_until_ready "$csv" "vLLM" "$timeout" "$interval" 3 || rc=$?
+  vllm_wait_until_ready "$csv" "vLLM" "$timeout" "$interval" || rc=$?
   case "$rc" in
-    0) ok "vLLM ready" ;;
-    2) warn "no vLLM container came up — those models will go to OpenRouter" ;;
-    3) warn "vLLM was not ready within ${timeout}s — contexts will be registered at the default" ;;
-    *) warn "vLLM readiness unknown (rc=$rc)" ;;
+    0) ok "every model server answers" ;;
+    3) warn "not every server was ready within ${timeout}s — contexts will be registered at the default" ;;
+    *) warn "server readiness unknown (rc=$rc)" ;;
   esac
   return 0
 }
 
-# `whisper` profile once a backend is set: WHISPER_URLS or a whisper-large-v3 entry in VLLM_PLACED
-step_enable_stt_profile() {
-  [[ -n "$(env_get WHISPER_URLS)" || "$(env_get VLLM_PLACED)" == *whisper-large-v3=* ]] || return 0
-  local profiles; profiles="$(env_get COMPOSE_PROFILES)"
-  profiles="${profiles:-tools,models}"
-  [[ ",${profiles}," == *",whisper,"* ]] && return 0
-  env_set COMPOSE_PROFILES "${profiles},whisper"
-  echo "  [profile] COMPOSE_PROFILES=${profiles},whisper (transcription shim)"
-}
-
-# `imagegen` profile once IMAGEGEN_BACKENDS or IMAGEGEN_PLACED is set
-step_enable_imagegen_profile() {
-  [[ -n "$(env_get IMAGEGEN_BACKENDS)$(env_get IMAGEGEN_PLACED)" ]] || return 0
-  local profiles; profiles="$(env_get COMPOSE_PROFILES)"
-  profiles="${profiles:-tools,models}"
-  [[ ",${profiles}," == *",imagegen,"* ]] && return 0
-  env_set COMPOSE_PROFILES "${profiles},imagegen"
-  echo "  [profile] COMPOSE_PROFILES=${profiles},imagegen (image shim)"
-}
-
-# SearXNG and LiteLLM read their config only at start; a rewrite needs a restart
-SEARXNG_CONFIG_CHANGED=0
 LITELLM_CONFIG_CHANGED=0
 
 file_sha() {
@@ -150,18 +136,15 @@ file_sha() {
 
 step_gen_configs() {
   hdr "2. Generating configuration"
-  local before
-  before="$(file_sha services/searxng/settings.yml)"
-  "${SCRIPT_DIR}/gen-searxng-config.sh"
-  [[ "$before" == "$(file_sha services/searxng/settings.yml)" ]] || SEARXNG_CONFIG_CHANGED=1
-  before="$(file_sha services/litellm/config.yaml)"
-  # The model catalogue is read through the scheduler
-  ensure_scheduler_deps || return 1
+  ensure_python_deps || return 1
+  if have_nodes; then
+    python3 -m kloudllm endpoints --write-env
+  fi
+  local before; before="$(file_sha services/litellm/config.yaml)"
   "${SCRIPT_DIR}/gen-litellm-config.sh"
   [[ "$before" == "$(file_sha services/litellm/config.yaml)" ]] || LITELLM_CONFIG_CHANGED=1
 }
 
-# Restart of a running service only; `up` would start one outside the active profiles
 restart_if_running() {
   [[ -n "$(docker compose ps -q "$1" 2>/dev/null)" ]] || return 0
   docker compose restart "$1"
@@ -169,16 +152,12 @@ restart_if_running() {
 }
 
 step_apply_configs() {
-  (( SEARXNG_CONFIG_CHANGED )) && restart_if_running searxng
   (( LITELLM_CONFIG_CHANGED )) && restart_if_running litellm
   return 0
 }
 
 step_compose_up() {
   hdr "3. Starting the stack"
-  local profiles; profiles="$(env_get COMPOSE_PROFILES)"
-  echo "  profiles: ${profiles:-tools,models}"
-
   if (( BUILD_LOCAL )); then
     info "--build: images come from this working tree, not from the registry"
     docker compose up -d --build
@@ -187,8 +166,7 @@ step_compose_up() {
     return 0
   fi
 
-  # --ignore-pull-failures: one unreachable tag does not stop the rest;
-  # --no-build: no local build in place of a missing published image
+  # --no-build: a missing published image fails instead of building locally
   docker compose pull --ignore-pull-failures
   if ! docker compose up -d --no-build; then
     err "an image is missing and could not be pulled"
@@ -200,157 +178,133 @@ step_compose_up() {
   step_apply_configs
 }
 
+gateway_code() {
+  curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$1" 2>/dev/null || echo 000
+}
+
 step_wait_gateway() {
   hdr "4. Checking the gateway"
-  local max=120 step=5 elapsed code
+  local max=180 step=5 elapsed code litellm
   for elapsed in $(seq 0 "$step" "$max"); do
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://localhost:${GATEWAY_PORT}/health" 2>/dev/null || echo 000)
-    printf "\r    [%3ds] gateway: %-6s" "$elapsed" "$code"
-    [[ "$code" == "200" ]] && { echo; ok "gateway responding"; return 0; }
+    code=$(gateway_code "http://localhost:${GATEWAY_PORT}/health")
+    litellm=$(gateway_code "http://localhost:${GATEWAY_PORT}/litellm/health/liveliness")
+    printf "\r    [%3ds] gateway: %-4s litellm: %-4s" "$elapsed" "$code" "$litellm"
+    [[ "$code" == 200 && "$litellm" == 200 ]] && { echo; ok "gateway and LiteLLM responding"; return 0; }
     sleep "$step"
   done
-  echo; warn "gateway did not respond within ${max}s — docker compose logs gateway"
+  echo; warn "not responding within ${max}s — docker compose logs gateway litellm"
   return 1
 }
 
-# Probe answers that mean the service is up behind the gateway (MCP endpoints
-# answer GET with 405/406)
-capability_up() {
-  case "$1" in 200|202|400|405|406) return 0 ;; *) return 1 ;; esac
-}
+# ───────────────────────── addresses ─────────────────────────
 
-# Capabilities behind the gateway: "<name>|<public path>|<probe>|<blocking>".
-# blocking=0 for transcription: its shim runs only under the `whisper` profile.
-CAPABILITIES=(
-  "LiteLLM|/litellm|/litellm/health/liveliness|1"
-  "Web search|/tools/search|/tools/search/healthz|1"
-  "Document fetch|/tools/fetch|/tools/fetch/health|1"
-  "Code execution|/tools/exec|/tools/exec/health|1"
-  "Deep research|/tools/research|/tools/research/mcp|1"
-  "Transcription|/tools/stt|/tools/stt/health|0"
-)
-
-step_wait_services() {
-  hdr "5. Waiting for services"
-  local max="${KLOUDCHAT_SERVICE_WAIT:-180}" step=5 elapsed pending
-  for elapsed in $(seq 0 "$step" "$max"); do
-    pending=0
-    local spec probe blocking
-    for spec in "${CAPABILITIES[@]}"; do
-      IFS='|' read -r _ _ probe blocking <<<"$spec"
-      [[ "$blocking" == 1 ]] || continue
-      local code; code=$(gateway_code "http://localhost:${GATEWAY_PORT}${probe}")
-      capability_up "$code" || pending=$((pending+1))
-    done
-    printf "\r    [%3ds] capabilities not ready: %d " "$elapsed" "$pending"
-    (( pending == 0 )) && { echo; ok "all capabilities responding"; return 0; }
-    sleep "$step"
-  done
-  echo; err "some capabilities did not respond within ${max}s — see the table below"
-  return 1
-}
-
-# ───────────────────────── integration URLs ─────────────────────────
-
-# Addresses for the UI admin screen (Settings → System → Integrations) with
-# per-capability status
 role_urls() {
   local host; host="$(hostname -I 2>/dev/null | awk '{print $1}')"
   host="${host:-localhost}"
   local base="http://${host}:${GATEWAY_PORT}"
-
-  hdr "Addresses for the UI admin screen"
+  hdr "Addresses"
+  local portal; portal="$(env_get PORTAL_PUBLIC_URL)"
+  printf "  %-22s %s\n" "Portal (users)" "${portal:-$base}/portal/"
+  printf "  %-22s %s\n" "OpenAI-compatible API" "${base}/v1"
+  printf "  %-22s %s\n" "LiteLLM admin API" "${base}/litellm"
+  printf "  %-22s %s\n" "LiteLLM admin UI" "${base}/litellm/ui/  (user 'admin', password LITELLM_MASTER_KEY)"
+  printf "  %-22s %s\n" "GPU metrics" "${base}/metrics/targets  (header X-Metrics-Key: METRICS_KEY)"
   echo
-  printf "  %-14s %s\n" "Backend URL" "$base"
-  echo "  (enter this one address under 'Integrations' and use auto-fill for the rest)"
-  echo
-  printf "  %-46s %-18s %s\n" "URL" "CAPABILITY" "STATUS"
-  local name path probe
-  for spec in "${CAPABILITIES[@]}"; do
-    IFS='|' read -r name path probe _ <<<"$spec"
-    local code; code=$(gateway_code "${base}${probe}")
-    local status
-    if capability_up "$code"; then
-      printf "  %-46s %-18s %s\n" "${base}${path}" "$name" "connected"
-      continue
-    fi
-    case "$code" in
-      # The gateway's own refusal of /tools/* without the right X-Tools-Key
-      401) [[ "$path" == /tools/* ]] && status="key rejected (TOOLS_GATEWAY_KEY)" || status="http 401" ;;
-      502|503)                 status="not started" ;;
-      000)                     status="no gateway response" ;;
-      *)                       status="http ${code}" ;;
-    esac
-    printf "  %-46s %-18s %s\n" "${base}${path}" "$name" "$status"
-  done
-  echo
-  echo "  'not started' means that service's container is not running — check COMPOSE_PROFILES"
-  echo "  The LiteLLM master key is LITELLM_MASTER_KEY in .env (enter it in the UI as well)"
-  echo "  /tools/* needs TOOLS_GATEWAY_KEY from .env: set the same value as KCHAT_TOOLS_GATEWAY_KEY in KloudChat's .env"
-  echo "  LiteLLM's own admin UI: ${base}/litellm/ui/ — user 'admin', password the master key."
-  echo "  It is left reachable on purpose: the gateway is reachable from the internal network only"
+  echo "  An application gets its own key: ./scripts/manage.sh app create --name <app>"
+  echo "  The master key stays with the operator. Keep the gateway on the private network."
 }
 
-# ───────────────────────── node installation ─────────────────────────
+# ───────────────────────── GPU nodes ─────────────────────────
 
-dispatch_csv() {
-  local role="$1"; shift
-  local var="${role^^}_NODES"
-  local csv; csv="$(env_get "$var")"
-  if [[ -z "$csv" ]]; then
-    hdr "[${role}] localhost (${var} is empty — running on this host)"
-    "${SCRIPT_DIR}/install-${role}.sh" "$@"
-    return $?
+# Node rows (id, host, remote_dir, models_root, hold, models, gpu_exporter);
+# NODE_FILTER: id, host or SSH target
+NODE_FILTER=""
+node_rows() {
+  have_nodes || { err "no ${NODES_FILE} — copy nodes.example.yaml"; return 1; }
+  local rows; rows="$(kloudllm_py list)" || return 1
+  if [[ -n "$NODE_FILTER" ]]; then
+    rows="$(awk -F'\t' -v k="$NODE_FILTER" '$1==k || $2==k || $2 ~ ("@" k "$")' <<<"$rows")"
+    [[ -n "$rows" ]] || { err "no node '${NODE_FILTER}' in ${NODES_FILE}"; return 1; }
   fi
-  local host n=0 fail=0 held
-  held=",$(env_get "${role^^}_NODES_HOLD" | tr -d '[:space:]'),"
-  while IFS= read -r host; do
-    # Held nodes (VLLM_NODES_HOLD) run something else; nothing is installed there
-    if [[ "$held" == *",${host},"* || "$held" == *",${host#*@},"* ]]; then
-      hdr "[${role}] ${host} — held (${role^^}_NODES_HOLD), skipped"
+  printf '%s\n' "$rows"
+}
+
+# scripts/node.sh on every non-held node, after pushing the repo and seeding .env
+run_on_nodes() {  # $1=per-node args mode (fixed|models)  rest=node.sh args
+  local mode="$1"; shift
+  local rows id host dir root hold models exporter n=0 fail=0 args
+  rows="$(node_rows)" || return 1
+  while IFS=$'\t' read -r id host dir root hold models exporter; do
+    [[ -n "$id" ]] || continue
+    if [[ "$hold" == 1 ]]; then
+      hdr "[${id}] ${host} — hold, skipped"
       continue
+    fi
+    args=("$@")
+    if [[ "${args[0]:-}" == install && "$exporter" != 1 ]]; then
+      args+=(--no-exporter)
+    fi
+    if [[ "$mode" == models ]]; then
+      [[ "$models" == - ]] && { hdr "[${id}] ${host} — no models in nodes.yaml"; continue; }
+      local IFS=,; read -r -a args <<<"$models"; unset IFS
+      args=(download "${args[@]}")
     fi
     n=$((n+1))
-    hdr "[${role}] ${host}"
+    hdr "[${id}] ${host}: node.sh ${args[*]}"
     if is_local_host "$host"; then
-      "${SCRIPT_DIR}/install-${role}.sh" "$@" \
-        || { warn "install-${role}.sh failed (local): $host"; fail=$((fail+1)); }
-    else
-      if ! rsync_push "$host"; then warn "rsync failed: $host"; fail=$((fail+1)); continue; fi
-      rsync_push_env_if_absent "$host"
-      local qargs="" a
-      for a in "$@"; do qargs+=" $(printf '%q' "$a")"; done
-      if ! ssh_run "$host" "KLOUDCHAT_DISPATCHED=1 ./scripts/setup.sh ${role}${qargs}"; then
-        warn "setup.sh ${role} failed: $host"; fail=$((fail+1))
-      fi
+      "${SCRIPT_DIR}/node.sh" "${args[@]}" || { warn "failed: ${id}"; fail=$((fail+1)); }
+      continue
     fi
-  done < <(csv_split "$csv")
+    if ! rsync_push "$host" "$dir"; then warn "rsync failed: ${host}"; fail=$((fail+1)); continue; fi
+    rsync_push_env_if_absent "$host" "$dir" "$root" || warn "${host}: could not seed .env"
+    local q="" a
+    for a in "${args[@]}"; do q+=" $(printf '%q' "$a")"; done
+    ssh_run "$host" "$dir" "./scripts/node.sh${q}" || { warn "failed: ${id}"; fail=$((fail+1)); }
+  done <<<"$rows"
   echo
-  ok "${role}: $((n-fail))/${n} succeeded, ${fail} failed"
-  (( fail > 0 )) && return 1 || return 0
+  ok "$((n-fail))/${n} nodes succeeded, ${fail} failed"
+  (( fail == 0 ))
 }
 
-# ───────────────────────── scheduler ─────────────────────────
-
-# PyYAML, the scheduler's only dependency
-ensure_scheduler_deps() {
-  python3 -c "import yaml" 2>/dev/null && return 0
-  if [[ "${KLOUDCHAT_SCHEDULER_NO_AUTOINSTALL:-0}" == "1" ]] || ! command -v apt-get &>/dev/null; then
-    err "PyYAML is missing — sudo apt install python3-yaml (or pip install pyyaml)"
-    return 1
-  fi
-  hdr "Installing scheduler dependencies (apt): python3-yaml"
-  sudo apt-get install -y python3-yaml || { err "installation failed"; return 1; }
-  ok "installed"
+# After node changes: endpoints, LiteLLM config, restart
+refresh_litellm() {
+  step_wait_vllm
+  step_gen_configs
+  step_apply_configs
 }
 
-run_scheduler() {
-  local sub="${1:-}"; shift || true
-  [[ -n "$sub" ]] || { err "a scheduler subcommand is required: inventory | plan | apply"; return 2; }
-  command -v python3 &>/dev/null || { err "python3 not found"; return 1; }
-  ensure_scheduler_deps || return 1
-  hdr "[scheduler ${sub}]"
-  python3 -m scheduler "$sub" "$@"
+role_nodes() {
+  local cmd="${1:-}"; shift || true
+  # --node parsed here for SSH-side commands; python commands parse their own
+  local rest=() a
+  NODE_FILTER=""
+  case "$cmd" in
+    install|download|status|logs|exporter)
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --node) [[ -n "${2:-}" ]] || { err "--node needs a value"; return 2; }; NODE_FILTER="$2"; shift 2 ;;
+          *) rest+=("$1"); shift ;;
+        esac
+      done ;;
+  esac
+  case "$cmd" in
+    install)  run_on_nodes fixed install "${rest[@]}" ;;
+    download)
+      if (( ${#rest[@]} )); then run_on_nodes fixed download "${rest[@]}"
+      else run_on_nodes models; fi ;;
+    status) run_on_nodes fixed status "${rest[@]}" ;;
+    logs)
+      [[ -n "$NODE_FILTER" ]] || { err "nodes logs follows one node: give --node"; return 2; }
+      run_on_nodes fixed logs "${rest[@]}" ;;
+    exporter) run_on_nodes fixed exporter "${rest[@]}" ;;
+    check|render|endpoints|list|catalog) kloudllm_py "$cmd" "$@" ;;
+    apply)
+      [[ "${YES:-0}" == 1 ]] && set -- "$@" -y
+      kloudllm_py apply "$@" || return $?
+      refresh_litellm ;;
+    ""|-h|--help) usage ;;
+    *) err "unknown nodes command: $cmd"; return 2 ;;
+  esac
 }
 
 # ───────────────────────── roles ─────────────────────────
@@ -358,11 +312,11 @@ run_scheduler() {
 role_up() {
   step_env_check
   step_env_validate
+  step_wait_vllm
   step_gen_configs
   step_compose_up up
-  step_wait_gateway || true
   local rc=0
-  step_wait_services || rc=$?
+  step_wait_gateway || rc=$?
   role_urls
   return "$rc"
 }
@@ -370,31 +324,25 @@ role_up() {
 role_all() {
   step_env_check
   step_env_validate
-
-  # 1) GPU nodes; a failed node does not stop the rest
-  if [[ -n "$(env_get VLLM_NODES)" ]]; then
-    dispatch_csv vllm || true
+  if have_nodes; then
+    role_nodes install || warn "installation failed on some nodes"
+    role_nodes download || warn "download failed on some nodes"
+    kloudllm_py apply -y || warn "apply failed — using the endpoints already in .env"
   else
-    warn "VLLM_NODES is empty — skipping GPU node installation"
+    warn "no ${NODES_FILE} — no GPU nodes set up (OpenRouter and VLLM_ENDPOINTS only)"
   fi
-
-  # 2) Placement: writes VLLM_PLACED into .env
-  if [[ "${KLOUDCHAT_SKIP_SCHEDULER:-0}" != "1" && -n "$(env_get VLLM_NODES)" ]]; then
-    run_scheduler apply -y || warn "placement failed — using the endpoints already in .env"
-  fi
-
-  # 3) Profiles for the transcription and image shims
-  step_enable_stt_profile
-  step_enable_imagegen_profile
-
   step_wait_vllm
   step_gen_configs
   step_compose_up all
-  step_wait_gateway || true
   local rc=0
-  step_wait_services || rc=$?
+  step_wait_gateway || rc=$?
   role_urls
   return "$rc"
+}
+
+role_config() {
+  step_gen_configs
+  step_apply_configs
 }
 
 role_stack_stop() {
@@ -411,7 +359,8 @@ role_stack_start() {
 
 role_clean() {
   hdr "clean — DESTRUCTIVE: removes containers and runtime data"
-  echo "  Target: docker compose down + ./data (LiteLLM and index Postgres, code-interpreter Redis/MinIO, key ledger)"
+  echo "  Target: docker compose down + ./data (LiteLLM Postgres: keys, teams, spend; key ledger)"
+  echo "  GPU nodes are left alone (./scripts/node.sh down on a node)."
   echo "  This cannot be undone."
   if [[ "${YES:-0}" != "1" ]]; then
     local answer
@@ -439,11 +388,9 @@ main() {
         esac
       done
       if [[ "$role" == all ]]; then role_all; else role_up; fi ;;
+    nodes)     role_nodes "$@" ;;
+    config)    role_config ;;
     urls)      role_urls ;;
-    vllm)
-      if [[ "${KLOUDCHAT_DISPATCHED:-0}" == "1" ]]; then "${SCRIPT_DIR}/install-vllm.sh" "$@"
-      else dispatch_csv vllm "$@"; fi ;;
-    scheduler) run_scheduler "$@" ;;
     stop)      role_stack_stop ;;
     start)     role_stack_start ;;
     clean)     role_clean ;;

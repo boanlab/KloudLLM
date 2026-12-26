@@ -46,13 +46,13 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyyaml pytest ruff
+          pip install pyyaml pytest ruff -r services/metrics-shim/requirements.txt -r portal/requirements.txt
 
       - name: Lint Python
-        run: ruff check scheduler services
+        run: ruff check kloudllm services portal
 
       - name: Tests
-        run: pytest scheduler/tests services/litellm/tests services/crawl4ai-shim/tests services/search-shim/tests services/gpu-exporter/tests services/ocr-shim/tests services/imagegen-shim/tests services/metrics-shim/tests services/index-shim/tests services/whisper-shim/tests services/gateway/tests -q
+        run: pytest kloudllm/tests services/litellm/tests services/gpu-exporter/tests services/metrics-shim/tests services/gateway/tests portal/tests -q
 
   compose:
     name: Validate compose files
@@ -67,11 +67,17 @@ jobs:
       - name: Validate docker-compose.yml
         run: docker compose -f docker-compose.yml config --quiet
 
-      - name: Validate docker-compose.vllm.yml
-        run: docker compose -f docker-compose.vllm.yml config --quiet
+      - name: Validate docker-compose.gpu-exporter.yml
+        run: docker compose -f docker-compose.gpu-exporter.yml config --quiet
 
-      - name: Validate docker-compose.vllm-omni.yml
-        run: docker compose -f docker-compose.vllm-omni.yml config --quiet
+      # Every node of the example renders a valid compose file
+      - name: Validate rendered node compose files
+        run: |
+          pip install pyyaml
+          for id in $(KLOUDLLM_NODES_FILE=nodes.example.yaml python3 -m kloudllm list | cut -f1); do
+            KLOUDLLM_NODES_FILE=nodes.example.yaml python3 -m kloudllm render --node "$id" --offline > "/tmp/node-$id.yml"
+            docker compose -f "/tmp/node-$id.yml" config --quiet
+          done
 
       - name: Verify pinned LiteLLM spend-log redaction
         run: |
@@ -108,11 +114,11 @@ jobs:
 
           script = table("BUILD_TABLE")
 
-          # kloudchat-vllm is built on the GPU nodes and never pushed
+          # kloudllm-vllm is built on the GPU nodes and never pushed
           compose = sorted({
               m.group(1)
-              for f in ("docker-compose.yml", "docker-compose.vllm.yml")
-              for m in re.finditer(r"\$\{KLOUDCHAT_IMAGE_NS[^}]*\}/kloudchat-([a-z0-9-]+):",
+              for f in ("docker-compose.yml", "docker-compose.gpu-exporter.yml")
+              for m in re.finditer(r"\$\{KLOUDLLM_IMAGE_NS[^}]*\}/kloudllm-([a-z0-9-]+):",
                                    pathlib.Path(f).read_text())
           })
 

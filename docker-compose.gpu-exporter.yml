@@ -1,0 +1,37 @@
+# GPU-node hardware metrics (per-card GPU, node memory and CPU), served through
+# the orchestrator's /metrics/gpu-*. One per node, started by `scripts/node.sh`.
+name: kloudllm-exporter
+
+services:
+  gpu-exporter:
+    container_name: kloudllm-gpu-exporter
+    logging:
+      driver: json-file
+      options:
+        max-size: 50m
+        max-file: "5"
+    image: ${KLOUDLLM_IMAGE_NS:-boanlab}/kloudllm-gpu-exporter:${KLOUDLLM_IMAGE_TAG:-latest}
+    build:
+      context: ./services/gpu-exporter
+    restart: unless-stopped
+    ports:
+      - "${GPU_EXPORTER_PORT:-9835}:9835"
+    volumes:
+      # Node name for kloudllm_node_info
+      - /etc/hostname:/host/etc/hostname:ro
+    environment:
+      # nvidia-smi only
+      NVIDIA_DRIVER_CAPABILITIES: utility
+      NVIDIA_VISIBLE_DEVICES: all
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: [CMD, python3, -c, "import urllib.request; urllib.request.urlopen('http://localhost:9835/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
