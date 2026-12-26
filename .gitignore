@@ -1,18 +1,18 @@
 .env
 .env.bak*
-# Editor swap and backup files: a swap of .env holds the same live credentials
+# Editor swap/backup files (a swap of .env holds live credentials)
 .*.sw[a-p]
 *.sw[a-p]
 *~
 .claude/
 
-# Runtime configuration generated per deployment; templates are the *.example files
+# Generated per deployment from the *.example templates
 services/litellm/config.yaml
-services/searxng/settings.yml
-# This deployment's overrides of scheduler/models.yaml
-scheduler/site.yaml
+nodes.yaml
+compose.node.yml
+compose.check.yml
 
-# Service runtime data (postgres, minio, redis)
+# Runtime data (LiteLLM Postgres, key ledger)
 data/
 
 # Python
@@ -23,4 +23,3 @@ __pycache__/
 .pytest_cache/
 
 *.log
-services/litellm/config.yaml.bak*

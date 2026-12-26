@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}{{ site }}{% endblock %}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="{{ prefix }}/static/style.css">
+</head>
+<body data-prefix="{{ prefix }}">
+<header class="top">
+  <a class="brand" href="{{ prefix }}/"><span class="mark">K</span>{{ site }}</a>
+  <nav>
+    <a href="{{ prefix }}/" class="{{ 'on' if active == 'models' }}">모델</a>
+    <a href="{{ prefix }}/status" class="{{ 'on' if active == 'status' }}">상태</a>
+    <a href="{{ prefix }}/agents" class="{{ 'on' if active == 'agents' }}">에이전트 연동</a>
+    <a href="{{ prefix }}/api" class="{{ 'on' if active == 'api' }}">API</a>
+  </nav>
+  <code class="baseurl copyable" title="Base URL · 클릭하면 복사">{{ base }}/v1</code>
+  <span class="health" id="health" title="LiteLLM 상태"><i class="dot"></i><span>확인 중</span></span>
+</header>
+<main>
+{% block body %}{% endblock %}
+</main>
+<script src="{{ prefix }}/static/portal.js"></script>
+</body>
+</html>

@@ -8,8 +8,8 @@
 
 ## How it was verified
 
-<!-- Commands you ran and what they printed. "Not verified on hardware" is a fine
-     answer for GPU-node changes — say so explicitly rather than leaving it blank. -->
+<!-- Commands you ran and their output. For GPU-node changes, "Not verified on
+     hardware" is fine; say so rather than leaving it blank. -->
 
 - [ ] The checks under "Running the checks" in CONTRIBUTING.md pass
 - [ ] Docs updated for any flag, environment variable, or default that moved

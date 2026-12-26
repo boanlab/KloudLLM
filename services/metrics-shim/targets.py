@@ -6,11 +6,10 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-#: Model endpoint settings scanned for vLLM servers, each a comma-separated list:
-#: VLLM_ENDPOINTS and VLLM_PLACED (``url`` or ``id=url``) and WHISPER_URLS.
-_VLLM_KEY = re.compile(r"^(VLLM_ENDPOINTS|VLLM_PLACED|WHISPER_URLS)$")
+#: vLLM endpoint settings, comma-separated ``url`` or ``id=url``.
+_VLLM_KEY = re.compile(r"^(NODE_ENDPOINTS|VLLM_ENDPOINTS)$")
 GPU_EXPORTER_PORT = 9835
-#: vllm-omni's request histogram for one picture.
+#: vllm-omni image route.
 IMAGE_HANDLER = "/v1/images/generations"
 
 
@@ -40,7 +39,7 @@ def _base(raw: str) -> tuple[str, str, int] | None:
 
 
 def _images(raw: str) -> list[tuple[str, str]]:
-    """(served name, URL) pairs of IMAGEGEN_BACKENDS and IMAGEGEN_PLACED."""
+    """(model id, URL) pairs of NODE_IMAGE_ENDPOINTS and IMAGE_ENDPOINTS."""
     out = []
     for item in raw.split(","):
         name, sep, url = item.strip().partition("=")
@@ -52,8 +51,8 @@ def _images(raw: str) -> list[tuple[str, str]]:
 def discover(env: dict[str, str]) -> list[Target]:
     """Every model server and GPU node the settings name, once each.
 
-    GPU nodes: hosts of the model endpoints plus VLLM_NODES (`user@host`), each
-    with its gpu-exporter.
+    GPU nodes: hosts of the model endpoints plus NODE_HOSTS (nodes.yaml, held
+    nodes included), each with its gpu-exporter.
     """
     found: dict[str, Target] = {}
     hosts: list[str] = []
@@ -68,12 +67,12 @@ def discover(env: dict[str, str]) -> list[Target]:
             if parsed := _base(raw.rpartition("=")[2]):
                 url, host, port = parsed
                 add(Target(f"vllm-{_slug(host)}-{port}", "vllm", url, host))
-    images = f"{env.get('IMAGEGEN_BACKENDS', '')},{env.get('IMAGEGEN_PLACED', '')}"
+    images = f"{env.get('NODE_IMAGE_ENDPOINTS', '')},{env.get('IMAGE_ENDPOINTS', '')}"
     for model, raw in _images(images):
         if parsed := _base(raw):
             url, host, port = parsed
             add(Target(f"image-{_slug(host)}-{port}", "image", url, host, f"local/{model.removeprefix('local/')}"))
-    for node in env.get("VLLM_NODES", "").split(","):
+    for node in env.get("NODE_HOSTS", "").split(","):
         host = node.strip().rpartition("@")[2]
         if host and host not in hosts:
             hosts.append(host)
@@ -93,17 +92,14 @@ def _quote(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def image_text(model: str, metrics: str | None, in_flight: int | None) -> str:
-    """vLLM-named series for one vllm-omni server: one picture at a time, the rest wait.
+def image_text(model: str, metrics: str | None) -> str:
+    """vLLM-named series for one vllm-omni server.
 
-    The picture route's request count and total time carry over; its buckets stop
-    at 1 s, too short for a picture, so they are left out.
+    Request count and total time of the image route only; its buckets stop at
+    1 s, too short for an image, so they are dropped.
     """
     label = f'model_name="{_quote(model)}"'
     lines = []
-    if in_flight is not None:
-        lines.append(f"vllm:num_requests_running{{{label}}} {min(in_flight, 1)}")
-        lines.append(f"vllm:num_requests_waiting{{{label}}} {max(in_flight - 1, 0)}")
     for line in (metrics or "").splitlines():
         match = _SAMPLE.match(line)
         if not match or not match.group(1).startswith("http_request_duration_seconds_"):

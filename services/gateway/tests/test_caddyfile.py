@@ -1,4 +1,4 @@
-"""Static checks on the gateway's /tools access control.
+"""Static checks on the gateway's routes and the /metrics key.
 
 The behaviour itself (401 without the key, header stripped upstream) is
 checked against a running Caddy; these keep the file from drifting.
@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 CADDYFILE = (ROOT / "services/gateway/Caddyfile").read_text()
@@ -25,67 +27,58 @@ def _block(text: str, opener: str) -> str:
     raise AssertionError(f"unbalanced block: {opener}")
 
 
-def test_every_tools_route_sits_behind_the_key():
-    authorized = _block(_block(CADDYFILE, "handle /tools* {"), "handle @authorized {")
-    metrics = _block(_block(CADDYFILE, "handle /metrics/* {"), "handle @metrics_authorized {")
-    # Every upstream other than LiteLLM's two routes is inside an authorized block.
-    outside = CADDYFILE.replace(authorized, "").replace(metrics, "")
-    assert re.findall(r"reverse_proxy (\S+)", outside) == ["litellm:8000", "litellm:8000"]
-    routes = re.findall(r"handle_path (/tools/\w+)\*", CADDYFILE)
-    assert set(routes) == {
-        "/tools/search",
-        "/tools/fetch",
-        "/tools/exec",
-        "/tools/research",
-        "/tools/stt",
-        "/tools/index",
-        "/tools/ocr",
-    }
-    for route in routes:
-        assert f"handle_path {route}*" in authorized
+def _upstreams() -> set[str]:
+    return set(re.findall(r"reverse_proxy (\S+)", CADDYFILE))
+
+
+def test_only_litellm_metrics_shim_and_the_portal_are_reachable():
+    assert _upstreams() == {"litellm:8000", "metrics-shim:9200", "portal:9300"}
+
+
+def test_the_portal_is_served_under_its_prefix_and_the_root_redirects():
+    assert re.findall(r"reverse_proxy (\S+)", _block(CADDYFILE, "handle /portal* {")) == ["portal:9300"]
+    assert "redir * /portal/ 302" in _block(CADDYFILE, "handle / {")
 
 
 def test_the_matcher_compares_the_header_and_requires_a_long_key():
-    matcher = re.search(r"@authorized expression `(.+)`", CADDYFILE)
-    assert matcher
-    expr = matcher.group(1)
-    assert '{http.request.header.X-Tools-Key} == "{$TOOLS_GATEWAY_KEY}"' in expr
-    assert 'size("{$TOOLS_GATEWAY_KEY}") >= 32' in expr
-
-
-def test_the_key_is_stripped_before_every_tools_upstream():
-    authorized = _block(_block(CADDYFILE, "handle /tools* {"), "handle @authorized {")
-    proxies = re.findall(r"reverse_proxy [^\n{]+\{[^}]*\}", authorized)
-    assert len(proxies) == 7
-    for proxy in proxies:
-        assert "header_up -X-Tools-Key" in proxy, proxy
-
-
-def test_compose_refuses_to_start_the_gateway_without_a_key():
-    gateway = COMPOSE.split("\n  gateway:\n", 1)[1].split("\n  # ──", 1)[0]
-    assert re.search(r"TOOLS_GATEWAY_KEY: \$\{TOOLS_GATEWAY_KEY:\?", gateway)
-
-
-def test_metrics_take_the_tools_key_and_answer_401_without_it():
-    block = _block(CADDYFILE, "handle /metrics/* {")
-    matcher = re.search(r"@metrics_authorized expression `(.+)`", block)
-    tools = re.search(r"@authorized expression `(.+)`", CADDYFILE)
-    assert matcher and tools and matcher.group(1) == tools.group(1)
-    fallback = block.replace(_block(block, "handle @metrics_authorized {"), "")
-    assert '`{"error":"unauthorized"}` 401' in fallback
-    assert "reverse_proxy" not in fallback
+    matcher = re.search(r"@metrics_authorized expression `([^`]+)`", CADDYFILE)
+    assert matcher is not None
+    assert '{http.request.header.X-Metrics-Key} == "{$METRICS_KEY}"' in matcher.group(1)
+    assert 'size("{$METRICS_KEY}") >= 32' in matcher.group(1)
 
 
 def test_metrics_go_only_to_metrics_shim_with_the_key_stripped():
     authorized = _block(_block(CADDYFILE, "handle /metrics/* {"), "handle @metrics_authorized {")
     assert re.findall(r"reverse_proxy (\S+)", authorized) == ["metrics-shim:9200"]
-    assert "header_up -X-Tools-Key" in authorized
-    # No upstream is taken from the request
-    assert "{http.request" not in authorized
+    assert "header_up -X-Metrics-Key" in authorized
+
+
+def test_metrics_answer_401_without_the_key():
+    metrics = _block(CADDYFILE, "handle /metrics/* {")
+    rest = metrics.replace(_block(metrics, "handle @metrics_authorized {"), "")
+    assert "respond `{\"error\":\"unauthorized\"}` 401" in rest
+    assert "reverse_proxy" not in rest
+
+
+def test_unknown_paths_are_404():
+    assert CADDYFILE.rstrip().endswith("respond `{\"error\":\"unknown path\"}` 404\n\t}\n}")
+
+
+def test_compose_refuses_to_start_the_gateway_without_a_key():
+    gateway = yaml.safe_load(COMPOSE)["services"]["gateway"]
+    assert "METRICS_KEY:?" in str(gateway["environment"]["METRICS_KEY"])
 
 
 def test_compose_gives_metrics_shim_only_the_endpoint_settings():
-    shim = COMPOSE.split("\n  metrics-shim:\n", 1)[1].split("\n  # ──", 1)[0]
-    assert "profiles: [tools]" in shim
-    assert "KEY" not in shim and "env_file" not in shim
-    assert "METRICS_" not in COMPOSE
+    env = yaml.safe_load(COMPOSE)["services"]["metrics-shim"]["environment"]
+    assert set(env) <= {
+        "NODE_ENDPOINTS", "NODE_IMAGE_ENDPOINTS", "NODE_HOSTS",
+        "VLLM_ENDPOINTS", "IMAGE_ENDPOINTS", "GPU_EXPORTER_PORT", "LOG_LEVEL",
+    }
+
+
+def test_compose_gives_the_portal_no_secret():
+    portal = yaml.safe_load(COMPOSE)["services"]["portal"]
+    assert set(portal["environment"]) <= {"PORTAL_PUBLIC_URL", "PORTAL_KEY_CONTACT", "PORTAL_TITLE"}
+    assert all(v.endswith(":ro") for v in portal["volumes"])
+    assert "litellm-data" not in portal["networks"]

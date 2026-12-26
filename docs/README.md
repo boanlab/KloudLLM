@@ -4,54 +4,51 @@
 
 1. [Prerequisites](prerequisites.md): hardware and software checklist
 2. [Environment variables](env-reference.md): filling in `.env`
-3. Bring it up with `./scripts/setup.sh all`
-4. Paste the addresses from `./scripts/setup.sh urls` into the UI admin screen
-5. If something is wrong, go to [Troubleshooting](troubleshooting.md)
+3. Describe the GPU nodes in `nodes.yaml` ([models and nodes](models.md#nodesyaml))
+   and check them: `./scripts/setup.sh nodes check`
+4. Bring it up with `./scripts/setup.sh all`
+5. Give each application its key: `./scripts/manage.sh app create --name <app>`
+6. If something is wrong, go to [Troubleshooting](troubleshooting.md)
 
 ## Structure
 
-One gateway port is exposed; behind it, LiteLLM, seven tools and GPU metrics
-are split by path ([paths and profiles](tools.md#paths-and-the-calls-behind-them)). GPU
-nodes live outside this stack: LiteLLM, whisper-shim and imagegen-shim reach
-them at the URLs the [scheduler](../scheduler/README.md) writes into `.env`, or
-the ones you list yourself (`VLLM_ENDPOINTS`, `WHISPER_URLS`,
-`IMAGEGEN_BACKENDS`). A chat model with no room on any node is served through OpenRouter;
-embedding, reranking, transcription and image models are local only, so
-documents, audio and pictures never leave the network.
+One gateway port is exposed. Behind it, LiteLLM serves `/v1/*` (clients) and
+`/litellm/*` (admin), metrics-shim serves the GPU nodes' metrics on
+`/metrics/*`, and the portal serves users the model list, live state and
+setup guides on `/portal`. The model servers run on the GPU nodes, one container per
+instance, rendered from `nodes.yaml`; LiteLLM calls them directly with
+`NODE_API_KEY`. Each local model is `local/<id>`; its OpenRouter twin, when it
+has one, is a separate model under the OpenRouter slug. Falling back from one
+to the other is the client's choice ([API](api.md#saturation-429-local_saturated)).
 
-`/tools/*` requires `TOOLS_GATEWAY_KEY` ([authentication](tools.md#authentication)).
 The gateway port must only be open inside a private network.
 
 ## Documents
 
 **Setup and when something breaks**
 
-- [Prerequisites](prerequisites.md): hardware, multi-node SSH
+- [Prerequisites](prerequisites.md): hardware, SSH to the nodes
 - [Troubleshooting](troubleshooting.md): first checks, restart loops, vLLM cold-start failures, where the logs are
 - [Environment variables](env-reference.md): every `.env` key and the generated secrets
 
 **Models and nodes**
 
-- [Model configuration](models.md): registration, routing, OpenRouter fallback, strict-local, retrieval
-- [Scheduler](../scheduler/README.md): which model lands on which node
-- [GPU memory](gpu-memory.md): what fits on each node class, and the vLLM tuning knobs
+- [Models and nodes](models.md): the catalogue, `nodes.yaml`, what LiteLLM registers, OpenRouter
+- [GPU memory](gpu-memory.md): the dry-run, the live check, what fits on each card
 
-**Tools**
+**Clients**
 
-- [Tools](tools.md): the services behind the gateway (and imagegen-shim) and how requests reach them
-- [Deep research internals](internal/deep-research.md): the LDR sidecar
+- [API](api.md): endpoints, model names, `model_info`, keys, saturation, metrics
+- [Portal](portal.md): the users' pages: models, state, API and coding-agent guides
 
 ## Where to change what
 
 | Goal | Look at |
 |---|---|
-| Add a commercial OpenRouter model | [models](models.md), `scripts/lib.sh` |
-| Change which models are deployed | `VLLM_MODELS` in `.env` plus [scheduler/models.yaml](../scheduler/models.yaml) |
-| Add a node or rebalance | [scheduler](../scheduler/README.md) |
-| Adjust vLLM memory or context | [GPU memory](gpu-memory.md#tuning-knobs) |
-| Tune the OpenRouter overflow gate | [env-reference](env-reference.md) |
-| Choose which services run | `COMPOSE_PROFILES` in `.env` |
+| Change which models run on which node | `nodes.yaml`, then `./scripts/setup.sh nodes apply` |
+| Add a model to the catalogue | [models](models.md#adding-a-model), `kloudllm/models.yaml` |
+| Add a commercial OpenRouter model | [models](models.md#openrouter), `scripts/lib.sh` |
+| Adjust vLLM memory or context | `gpu_util`, `max_len` in `nodes.yaml`; [GPU memory](gpu-memory.md) |
+| Give an application access | `./scripts/manage.sh app create` ([API](api.md#keys)) |
+| Tune the saturation gate | `CONCURRENCY_GATE_*` in [env-reference](env-reference.md#5-litellm) |
 | Diagnose something that will not start | [troubleshooting](troubleshooting.md) |
-
-Agent instructions, MCP connectors and user management belong to the UI.
-Change those in the `KloudChat` admin screen, not in this repository.

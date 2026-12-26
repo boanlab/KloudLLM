@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# Usage: node.sh <command> [options]
+#
+# Runs on a GPU node: prepares it and drives its containers. What it serves is
+# decided on the orchestrator (`python3 -m kloudllm apply` writes compose.node.yml).
+#
+# Commands
+#   install [--image <tag>] [--omni-image <tag>] [--no-omni] [--no-exporter] [--reinstall]
+#                         GPU runtime check, vLLM image (pull + this repo's layer),
+#                         vllm-omni image, model directory, gpu-exporter
+#   download <id>... | --all
+#                         weights of catalogued models (kloudllm/models.yaml)
+#   models                the catalogue, with what is downloaded here
+#   up [name...]          start compose.node.yml (every instance, or those named)
+#   down                  stop and remove the instances
+#   restart [name...]     restart instances
+#   logs [name]           follow logs
+#   status                instances, health, cards; gpu-exporter
+#   exporter up|down      the hardware metrics container alone
+#
+# Environment (shell, then the node's .env)
+#   VLLM_BASE_IMAGE   upstream vLLM image (recorded by install --image)
+#   VLLM_OMNI_IMAGE   vllm-omni image (recorded by install --omni-image)
+#   VLLM_MODELS_ROOT  model storage (default /var/lib/vllm/models)
+#   HF_TOKEN          gated repositories
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+ENV_FILE="${PROJECT_DIR}/.env"
+source "${SCRIPT_DIR}/lib.sh"
+
+: "${VLLM_MODELS_ROOT:=$(env_get VLLM_MODELS_ROOT)}"
+: "${VLLM_MODELS_ROOT:=/var/lib/vllm/models}"
+NODE_COMPOSE="${PROJECT_DIR}/compose.node.yml"
+NODE_PROJECT=kloudllm-node
+EXPORTER_COMPOSE="${PROJECT_DIR}/docker-compose.gpu-exporter.yml"
+VLLM_IMAGE_LOCAL="kloudllm-vllm:local"
+OMNI_IMAGE_DEFAULT="vllm/vllm-omni:v0.30.0"
+
+usage() { sed -n '2,/^[^#]/p' "$0" | sed -n 's/^# \{0,1\}//p'; exit "${1:-1}"; }
+
+# ───────────────────────── catalogue ─────────────────────────
+
+# models.yaml as TSV; system PyYAML, else uv
+catalog_rows() {
+  if python3 -c "import yaml" 2>/dev/null; then
+    (cd "$PROJECT_DIR" && python3 -m kloudllm catalog)
+  elif command -v uv &>/dev/null; then
+    (cd "$PROJECT_DIR" && uv run --quiet --no-project --with pyyaml python3 -m kloudllm catalog)
+  else
+    err "reading kloudllm/models.yaml needs PyYAML (sudo apt install python3-yaml) or uv"
+    return 1
+  fi
+}
+
+declare -A CAT_REPO=() CAT_DIR=() CAT_RUNNER=()
+CAT_IDS=()
+load_catalog() {
+  local rows id api or tmo cap pres temp repo dir runner edits
+  rows="$(catalog_rows)" || exit 1
+  while IFS=$'\t' read -r id api or tmo cap pres temp repo dir runner edits; do
+    [[ -n "$id" ]] || continue
+    CAT_IDS+=("$id"); CAT_REPO[$id]="$repo"; CAT_DIR[$id]="$dir"; CAT_RUNNER[$id]="$runner"
+  done <<<"$rows"
+}
+
+# Weights complete: every indexed shard, or safetensors beside model_index.json/config.json
+weights_complete() {
+  local dest="$1" index="$1/model.safetensors.index.json" shard
+  if [[ -f "$dest/model_index.json" ]]; then
+    compgen -G "$dest/*/*.safetensors" >/dev/null || compgen -G "$dest/*.safetensors" >/dev/null
+    return
+  fi
+  [[ -f "$dest/config.json" ]] || return 1
+  if [[ -f "$index" ]]; then
+    while IFS= read -r shard; do
+      [[ -s "$dest/$shard" ]] || return 1
+    done < <(jq -r '.weight_map[]' "$index" | sort -u)
+    return 0
+  fi
+  compgen -G "$dest/*.safetensors" >/dev/null || compgen -G "$dest/*/*.safetensors" >/dev/null
+}
+
+# ───────────────────────── install ─────────────────────────
+
+cmd_install() {
+  local reinstall=0 image="" omni_image="" omni=1 exporter=1
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --reinstall)   reinstall=1; shift ;;
+      --image)       image="$2"; shift 2 ;;
+      --omni-image)  omni_image="$2"; shift 2 ;;
+      --no-omni)     omni=0; shift ;;
+      --no-exporter) exporter=0; shift ;;
+      *) err "unknown option: $1"; usage ;;
+    esac
+  done
+  [[ -f "$ENV_FILE" ]] || { cp "${PROJECT_DIR}/.env.node.example" "$ENV_FILE" && chmod 600 "$ENV_FILE"; }
+
+  hdr "0. Environment"
+  require_supported_platform
+  ok "OS / ARCH: $(detect_os) / $(detect_arch)"
+  has_nvidia_gpu || { err "no NVIDIA GPU detected — vLLM requires one"; exit 1; }
+  gpu_is_supported || warn "$(get_gpu_name) is outside the supported cards (GB10, RTX 5090, RTX PRO 5000/6000)"
+  ok "GPU: $(get_gpu_name) (class=$(detect_gpu_class))"
+  command -v docker &>/dev/null || { err "Docker not found."; exit 1; }
+  ok "Docker $(docker --version | awk '{print $3}' | tr -d ',')"
+
+  # real --gpus run; `docker info` Runtimes has false negatives
+  hdr "1. GPU runtime"
+  if docker run --rm --gpus all --entrypoint nvidia-smi nvcr.io/nvidia/cuda:12.6.3-base-ubuntu24.04 -L &>/dev/null; then
+    ok "GPU passthrough confirmed (--gpus all)"
+  elif grep -q "Runtimes:.*nvidia" <<<"$(docker info 2>/dev/null)"; then
+    warn "GPU passthrough probe failed but the nvidia runtime is registered — likely a CUDA base image pull issue, continuing"
+  else
+    err "the nvidia container runtime is not working — install nvidia-container-toolkit and restart docker"
+    echo "  → sudo apt install -y nvidia-container-toolkit"
+    echo "  → sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker"
+    exit 1
+  fi
+
+  hdr "2. vLLM image"
+  local base; base="${image:-${VLLM_BASE_IMAGE:-$(env_get VLLM_BASE_IMAGE)}}"
+  base="${base:-$(vllm_default_image)}"
+  [[ -n "$base" ]] || { err "could not determine the vLLM base image — pass --image"; exit 1; }
+  echo "  base:    $base"
+  echo "  derived: $VLLM_IMAGE_LOCAL"
+  if (( reinstall )) || ! docker image inspect "$base" &>/dev/null; then
+    echo "  → pull (~10 GB)"
+    docker pull "$base"
+  fi
+  local digest; digest="$(image_base_digest "$base")"
+  [[ -n "$digest" ]] && echo "  digest:  $digest"
+  # local layer: pytest (torch._dynamo), audio decoders for transcription
+  docker build --quiet --build-arg "BASE_IMAGE=${digest:-$base}" -t "$VLLM_IMAGE_LOCAL" \
+    "${PROJECT_DIR}/services/vllm" >/dev/null
+  ok "image ready: $(docker image inspect "$VLLM_IMAGE_LOCAL" --format '{{.Size}}' | awk '{printf "%.1fGB",$1/1024/1024/1024}')"
+  local current; current="$(env_get VLLM_IMAGE)"
+  if [[ -n "$current" && "$current" != "$VLLM_IMAGE_LOCAL" ]]; then
+    warn "VLLM_IMAGE=${current} kept (node override); built ${VLLM_IMAGE_LOCAL} alongside"
+  else
+    env_set VLLM_IMAGE "$VLLM_IMAGE_LOCAL"
+  fi
+  env_set VLLM_BASE_IMAGE "$base"
+  [[ -n "$digest" ]] && env_set VLLM_BASE_DIGEST "$digest"
+
+  if (( omni )); then
+    hdr "3. vllm-omni image (image and speech models)"
+    local oimg; oimg="${omni_image:-$(env_get VLLM_OMNI_IMAGE)}"; oimg="${oimg:-$OMNI_IMAGE_DEFAULT}"
+    if (( reinstall )) || ! docker image inspect "$oimg" &>/dev/null; then
+      docker pull "$oimg"
+    fi
+    env_set VLLM_OMNI_IMAGE "$oimg"
+    ok "$oimg"
+  fi
+
+  hdr "4. Model directory"
+  echo "  VLLM_MODELS_ROOT: $VLLM_MODELS_ROOT"
+  if [[ ! -d "$VLLM_MODELS_ROOT" ]]; then
+    if [[ -w "$(dirname "$VLLM_MODELS_ROOT")" ]]; then
+      mkdir -p "$VLLM_MODELS_ROOT"
+    else
+      sudo mkdir -p "$VLLM_MODELS_ROOT"
+      sudo chown "$USER:$USER" "$VLLM_MODELS_ROOT"
+    fi
+  fi
+  ok "directory ready: $VLLM_MODELS_ROOT ($(df -h "$VLLM_MODELS_ROOT" 2>/dev/null | awk 'NR==2 {print $4}' || echo '?') free)"
+
+  if (( exporter )); then
+    hdr "5. GPU exporter"
+    cmd_exporter up || warn "gpu-exporter did not start — no hardware metrics for this node"
+  fi
+
+  hdr "Next"
+  echo "  ./scripts/node.sh download <id>...   weights (./scripts/node.sh models lists them)"
+  echo "  on the orchestrator: ./scripts/setup.sh nodes check && ./scripts/setup.sh nodes apply"
+}
+
+# ───────────────────────── download ─────────────────────────
+
+pull_one() {
+  local id="$1" repo="${CAT_REPO[$1]}" dest="${VLLM_MODELS_ROOT}/${CAT_DIR[$1]}"
+  hdr "$id → $repo"
+  echo "  dest: $dest"
+  if weights_complete "$dest"; then
+    ok "already downloaded ($(du -sh "$dest" | cut -f1)) — delete the directory to re-download"
+    return 0
+  fi
+  local excludes=(--exclude "*.msgpack" --exclude "*.h5" --exclude "*.ot" --exclude "*.tflite"
+                  --exclude "*.pth" --exclude "*.gguf" --exclude "ggml*" --exclude "coreml/*"
+                  --exclude "openvino/*" --exclude "onnx/*")
+  case "${CAT_RUNNER[$id]}" in
+    image|speech) excludes+=(--exclude "*.jpg" --exclude "*.png") ;;
+    *)            excludes+=(--exclude "*fp32*") ;;
+  esac
+  # hf_xet: Xet-backed repos refuse plain HTTP
+  HF_TOKEN="$(env_get HF_TOKEN)" HF_HUB_DOWNLOAD_TIMEOUT=180 \
+    uv tool run --from "huggingface_hub[hf_xet]" hf download \
+      "$repo" --local-dir "$dest" --max-workers 4 "${excludes[@]}"
+  # .bin only where a repo ships nothing else
+  if compgen -G "$dest/*.safetensors" >/dev/null; then
+    rm -f "$dest"/*.bin "$dest"/pytorch_model*.bin 2>/dev/null || true
+  fi
+  weights_complete "$dest" || { err "incomplete download: $dest — re-run to resume"; return 1; }
+  ok "received $(du -sh "$dest" | cut -f1)"
+}
+
+cmd_download() {
+  (( $# )) || { err "name the models: ./scripts/node.sh download <id>... (or --all); ./scripts/node.sh models lists them"; exit 2; }
+  command -v uv &>/dev/null || { err "uv not found. curl -LsSf https://astral.sh/uv/install.sh | sh"; exit 1; }
+  command -v jq &>/dev/null || { err "jq not found. sudo apt install jq"; exit 1; }
+  load_catalog
+  [[ -n "$(env_get HF_TOKEN)" ]] || warn "HF_TOKEN not set — gated repositories will fail"
+  mkdir -p "$VLLM_MODELS_ROOT"
+  local ids=() id
+  if [[ "$1" == --all ]]; then ids=("${CAT_IDS[@]}"); else ids=("$@"); fi
+  for id in "${ids[@]}"; do
+    [[ -n "${CAT_REPO[$id]:-}" ]] || { err "unknown model: $id (./scripts/node.sh models)"; exit 2; }
+  done
+  local failed=()
+  for id in "${ids[@]}"; do pull_one "$id" || failed+=("$id"); done
+  (( ${#failed[@]} == 0 )) || { err "incomplete: ${failed[*]}"; exit 1; }
+}
+
+cmd_models() {
+  load_catalog
+  printf "  %-22s %-14s %-44s %s\n" ID RUNNER REPOSITORY HERE
+  local id here
+  for id in "${CAT_IDS[@]}"; do
+    here="-"
+    weights_complete "${VLLM_MODELS_ROOT}/${CAT_DIR[$id]}" && here="$(du -sh "${VLLM_MODELS_ROOT}/${CAT_DIR[$id]}" | cut -f1)"
+    printf "  %-22s %-14s %-44s %s\n" "$id" "${CAT_RUNNER[$id]}" "${CAT_REPO[$id]}" "$here"
+  done
+}
+
+# ───────────────────────── containers ─────────────────────────
+
+node_compose() {
+  [[ -f "$NODE_COMPOSE" ]] || { err "$NODE_COMPOSE not found — the orchestrator writes it: ./scripts/setup.sh nodes apply"; exit 2; }
+  docker compose -p "$NODE_PROJECT" -f "$NODE_COMPOSE" "$@"
+}
+
+cmd_exporter() {
+  case "${1:-up}" in
+    up)
+      docker compose -f "$EXPORTER_COMPOSE" pull --quiet gpu-exporter \
+        || warn "gpu-exporter pull failed — using the local image or building it"
+      docker compose -f "$EXPORTER_COMPOSE" up -d gpu-exporter
+      ok "gpu-exporter on :$(env_get GPU_EXPORTER_PORT | grep . || echo 9835)" ;;
+    down) docker compose -f "$EXPORTER_COMPOSE" down ;;
+    *) err "exporter up|down"; exit 2 ;;
+  esac
+}
+
+cmd_status() {
+  if [[ -f "$NODE_COMPOSE" ]]; then
+    node_compose ps
+    echo
+    local c
+    for c in $(docker ps -a --filter "label=com.docker.compose.project=${NODE_PROJECT}" --format '{{.Names}}'); do
+      printf "  %-32s %-10s cards %s\n" "$c" \
+        "$(docker inspect "$c" --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' 2>/dev/null)" \
+        "$(reserved_cards "$c")"
+    done
+  else
+    info "no compose.node.yml yet — nothing applied to this node"
+  fi
+  printf "  %-32s %s\n" gpu-exporter "$(docker inspect kloudllm-gpu-exporter --format '{{.State.Status}}' 2>/dev/null || echo missing)"
+}
+
+[[ $# -eq 0 ]] && usage
+sub="$1"; shift
+case "$sub" in
+  install)   cmd_install "$@" ;;
+  download)  cmd_download "$@" ;;
+  models)    cmd_models ;;
+  up)        node_compose up -d --no-build "$@" ;;
+  down)      node_compose down --remove-orphans ;;
+  restart)   node_compose restart "$@" ;;
+  logs)      node_compose logs -f "$@" ;;
+  status|ps) cmd_status ;;
+  exporter)  cmd_exporter "$@" ;;
+  -h|--help) usage 0 ;;
+  *)         err "unknown command: $sub"; usage ;;
+esac

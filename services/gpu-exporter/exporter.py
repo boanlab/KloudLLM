@@ -1,10 +1,10 @@
 """GPU and node metrics of one GPU node, in the Prometheus text format.
 
-GET /metrics runs `nvidia-smi` once per request and reads /proc. Standard
-library only. KloudChat reads it through the gateway's /metrics/gpu-* paths.
+GET /metrics runs `nvidia-smi` once per request and reads /proc; standard
+library only. Served through the gateway's /metrics/gpu-* paths.
 
-On GB10 (unified memory) nvidia-smi reports memory as [N/A]; the node's
-MemTotal/MemAvailable are the model memory there, so both are exported.
+Node MemTotal/MemAvailable exported too: on unified-memory GPUs (GB10)
+nvidia-smi reports memory as [N/A].
 """
 
 from __future__ import annotations
@@ -17,21 +17,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PORT = int(os.environ.get("PORT", "9835"))
 PROC = os.environ.get("PROC_ROOT", "/proc")
 SMI_TIMEOUT = float(os.environ.get("SMI_TIMEOUT_SEC", "5"))
-# The node's own /etc/hostname, mounted read-only; a container's hostname is its id
+# Host /etc/hostname, mounted read-only
 HOSTNAME_FILE = os.environ.get("HOSTNAME_FILE", "/host/etc/hostname")
 
 #: nvidia-smi field → (metric, scale to base unit)
 FIELDS: list[tuple[str, str | None, float]] = [
     ("index", None, 1),
     ("name", None, 1),
-    ("utilization.gpu", "kloudchat_gpu_utilization_percent", 1),
-    ("utilization.memory", "kloudchat_gpu_memory_utilization_percent", 1),
-    ("memory.used", "kloudchat_gpu_memory_used_bytes", 1024 * 1024),
-    ("memory.total", "kloudchat_gpu_memory_total_bytes", 1024 * 1024),
-    ("temperature.gpu", "kloudchat_gpu_temperature_celsius", 1),
-    ("power.draw", "kloudchat_gpu_power_watts", 1),
-    ("power.limit", "kloudchat_gpu_power_limit_watts", 1),
-    ("clocks.sm", "kloudchat_gpu_sm_clock_mhz", 1),
+    ("utilization.gpu", "kloudllm_gpu_utilization_percent", 1),
+    ("utilization.memory", "kloudllm_gpu_memory_utilization_percent", 1),
+    ("memory.used", "kloudllm_gpu_memory_used_bytes", 1024 * 1024),
+    ("memory.total", "kloudllm_gpu_memory_total_bytes", 1024 * 1024),
+    ("temperature.gpu", "kloudllm_gpu_temperature_celsius", 1),
+    ("power.draw", "kloudllm_gpu_power_watts", 1),
+    ("power.limit", "kloudllm_gpu_power_limit_watts", 1),
+    ("clocks.sm", "kloudllm_gpu_sm_clock_mhz", 1),
 ]
 
 
@@ -71,9 +71,9 @@ def parse_meminfo(text: str) -> list[str]:
             values[key] = int(parts[0]) * 1024
     out = []
     if "MemTotal" in values:
-        out.append(f"kloudchat_node_memory_total_bytes {values['MemTotal']}")
+        out.append(f"kloudllm_node_memory_total_bytes {values['MemTotal']}")
     if "MemAvailable" in values:
-        out.append(f"kloudchat_node_memory_available_bytes {values['MemAvailable']}")
+        out.append(f"kloudllm_node_memory_available_bytes {values['MemAvailable']}")
     return out
 
 
@@ -86,8 +86,8 @@ def parse_stat(text: str) -> list[str]:
                 return []
             idle = ticks[3] + ticks[4]
             return [
-                f'kloudchat_node_cpu_seconds_total{{mode="all"}} {sum(ticks[:8]) / 100:g}',
-                f'kloudchat_node_cpu_seconds_total{{mode="idle"}} {idle / 100:g}',
+                f'kloudllm_node_cpu_seconds_total{{mode="all"}} {sum(ticks[:8]) / 100:g}',
+                f'kloudllm_node_cpu_seconds_total{{mode="idle"}} {idle / 100:g}',
             ]
     return []
 
@@ -107,7 +107,7 @@ def node_name() -> str:
 
 
 def render() -> str:
-    lines = [f'kloudchat_node_info{{hostname="{_label(node_name())}"}} 1']
+    lines = [f'kloudllm_node_info{{hostname="{_label(node_name())}"}} 1']
     query = ",".join(field for field, _, _ in FIELDS)
     try:
         smi = subprocess.run(
@@ -117,14 +117,14 @@ def render() -> str:
         gpu = parse_smi(smi.stdout) if smi.returncode == 0 else []
     except (OSError, subprocess.TimeoutExpired):
         gpu = []
-    lines.append(f"kloudchat_gpu_up {1 if gpu else 0}")
+    lines.append(f"kloudllm_gpu_up {1 if gpu else 0}")
     lines += gpu
     lines += parse_meminfo(_read(f"{PROC}/meminfo"))
     lines += parse_stat(_read(f"{PROC}/stat"))
     load = _read(f"{PROC}/loadavg").split()
     if load:
-        lines.append(f"kloudchat_node_load1 {load[0]}")
-    lines.append(f"kloudchat_node_cpus {os.cpu_count() or 0}")
+        lines.append(f"kloudllm_node_load1 {load[0]}")
+    lines.append(f"kloudllm_node_cpus {os.cpu_count() or 0}")
     return "\n".join(lines) + "\n"
 
 

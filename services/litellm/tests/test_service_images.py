@@ -38,7 +38,7 @@ def test_a_moving_base_tag_carries_a_digest(dockerfile: Path) -> None:
     """A base image on a moving tag must be pinned by digest."""
     for ref in _from_lines(dockerfile):
         if ref.startswith("$"):
-            continue  # vLLM's ${BASE_IMAGE}; install-vllm.sh records its digest
+            continue  # vLLM's ${BASE_IMAGE}; node.sh install records its digest
         if "@sha256:" in ref:
             continue
         tag = ref.rsplit(":", 1)[1] if ":" in ref.rsplit("/", 1)[-1] else "latest"

@@ -1,19 +1,14 @@
-# Lint and test settings. The scheduler is a plain package run as
-# `python3 -m scheduler`; there is no build system.
+# Lint and test settings. kloudllm is a plain package run as
+# `python3 -m kloudllm`; there is no build system.
 
 [tool.ruff]
 target-version = "py311"
 line-length = 100
-extend-exclude = ["services/deep-research/patches"]
 
 [tool.ruff.lint]
-# Pyflakes, the pycodestyle subset that catches mistakes, isort, bugbear.
-# No `UP`: the code keeps `Optional[...]` under `from __future__ import annotations`.
+# Pyflakes, pycodestyle errors, isort, bugbear; no `UP` (the code keeps `Optional[...]`)
 select = ["E4", "E7", "E9", "F", "I", "B"]
-ignore = [
-  "B008",  # frozen dataclass defaults in keyword-only arguments (scheduler.applier)
-]
 
 [tool.pytest.ini_options]
-testpaths = ["scheduler/tests", "services/litellm/tests", "services/gateway/tests"]
+testpaths = ["kloudllm/tests", "services/litellm/tests", "services/gateway/tests", "services/metrics-shim/tests", "services/gpu-exporter/tests", "portal/tests"]
 pythonpath = ["."]

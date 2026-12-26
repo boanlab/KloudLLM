@@ -1,168 +1,146 @@
-# KloudChat-LLM
+# KloudLLM
 
-[![CI](https://github.com/boanlab/KloudChat-LLM/actions/workflows/ci.yml/badge.svg)](https://github.com/boanlab/KloudChat-LLM/actions/workflows/ci.yml)
+[![CI](https://github.com/boanlab/KloudLLM/actions/workflows/ci.yml/badge.svg)](https://github.com/boanlab/KloudLLM/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-The backend plane for KloudChat: a model gateway (LiteLLM) and the tools a chat
-turn calls, packaged together and exposed through **one gateway port**.
+Self-hosted models behind one OpenAI-compatible API. KloudLLM runs models on
+GPU nodes with vLLM (chat, embedding, rerank, transcription) and vllm-omni
+(image, speech), registers every one of them in LiteLLM next to the OpenRouter
+catalogue, and exposes the result through **one gateway port**.
 
-[`KloudChat`](https://github.com/boanlab/KloudChat) connects by entering that
-one address in its admin screen. No backend address is compiled into the UI.
+Any OpenAI-compatible client is a user of it; each application gets its own
+LiteLLM key. [`KloudChat`](https://github.com/boanlab/KloudChat) is one such
+client. Chat tools (search, fetch, code execution, research) belong to KloudChat.
 
 ```
-┌─ KloudChat (UI) ────────┐        ┌─ KloudChat-LLM ─────────────────────────┐
-│  web · API · DB         │        │  gateway :8080   ← the only exposed port │
-│                         │        │   /litellm/*        → litellm           │
-│  admin → integrations   │──URL──▶│   /tools/search/*   → search-shim       │
-│   one URL               │        │   /tools/fetch/*    → crawl4ai-shim     │
-│                         │        │   /tools/exec/*     → code-interpreter  │
-└─────────────────────────┘        │   /tools/research/* → deep-research     │
-                                   │   /tools/stt/*      → whisper-shim      │
-                                   │   /tools/index/*    → index-shim        │
-                                   │   /tools/ocr/*      → ocr-shim          │
-                                   │   /metrics/*        → metrics-shim      │
-                                   │                                         │
-                                   │  GPU nodes: vllm-* (whisper included)   │
-                                   └─────────────────────────────────────────┘
+clients ──key──▶ gateway :8080  (the only published port)
+                  │
+                  ├─ /v1/*       → LiteLLM ─┬─▶ local/<id>  GPU nodes
+                  │                         └─▶ <provider>/<id>  OpenRouter
+                  ├─ /litellm/*  → LiteLLM admin API and UI
+                  ├─ /metrics/*  → metrics-shim → vLLM, gpu-exporter
+                  └─ /portal     → portal (models, state, guides)
+
+GPU node (nodes.yaml): kloudllm-<model> per instance + gpu-exporter
 ```
 
-`/tools/*` and `/metrics/*` require the shared key `TOOLS_GATEWAY_KEY` in an
-`X-Tools-Key` header (KloudChat's API sends it); without it the gateway answers
-401. **The gateway port must only be open inside a private network**: the code
-execution endpoint sits behind it. Internal service keys are injected by the
-gateway; only `/litellm/*` and `/v1/*` pass the caller's key through. Details:
-[docs/tools.md](docs/tools.md#authentication), [SECURITY.md](SECURITY.md).
+**The gateway port must only be open inside a private network.** `/v1/*` and
+`/litellm/*` are authenticated by LiteLLM keys, `/metrics/*` by `METRICS_KEY`;
+the portal is open to anyone who reaches the port and shows what the network
+already serves (models, their state, GPU usage), never a key.
+Details: [docs/api.md](docs/api.md), [docs/portal.md](docs/portal.md), [SECURITY.md](SECURITY.md).
 
 ## Quick start
 
 ```bash
-./scripts/gen-env.sh          # create .env (secrets generated, external keys blank)
-$EDITOR .env                  # fill in the table below
-./scripts/setup.sh all
+./scripts/gen-env.sh                  # .env with generated secrets
+$EDITOR .env                          # OPENROUTER_API_KEY, HF_TOKEN
+cp nodes.example.yaml nodes.yaml      # GPU nodes and their models
+$EDITOR nodes.yaml
+./scripts/setup.sh nodes check        # fit check, changes nothing
+./scripts/setup.sh all                # nodes, then the stack
+./scripts/manage.sh app create --name kloudchat   # an app key
 ```
 
-Images come from Docker Hub. `./scripts/setup.sh all --build` builds this
-working tree's images instead.
-
-The run ends by printing the addresses to paste into the UI admin screen.
-Print them again at any time:
-
-```bash
-./scripts/setup.sh urls
-```
+Images come from Docker Hub; `./scripts/setup.sh all --build` builds this
+working tree's images instead. `./scripts/setup.sh urls` prints the addresses.
 
 ### What to fill in
 
-| Variable | Value | Notes |
+| Setting | Where | For |
 |---|---|---|
-| `OPENROUTER_API_KEY` | `sk-or-v1-...` | Commercial models and local fallback. Required without a GPU |
-| `HF_TOKEN` | optional | Hugging Face gated repositories, for weight downloads |
-| `VLLM_NODES` | `user@host,...` | GPU node SSH targets. The first is the head node (27B, retrieval, transcription); the rest are the pool (Flash, one per node) |
-| `VLLM_NODES_HOLD` | `user@host,...`, optional | Nodes in `VLLM_NODES` the scheduler leaves alone, such as an image-model node |
-| `VLLM_MODELS` | model id CSV | What the scheduler deploys, from `scheduler/models.yaml` |
-| `VLLM_ENDPOINTS` | CSV, optional | vLLM servers you run yourself: `http://host:port` (the generator asks what it serves) or `id=http://host:port`. Never written by the scheduler, which counts each entry as an instance of its model |
+| `OPENROUTER_API_KEY` | `.env` | Commercial models and OpenRouter twins |
+| `HF_TOKEN` (optional) | `.env` | Gated Hugging Face repositories |
+| `host`, `models` | `nodes.yaml` | Each node's SSH target and catalogue ids |
+| `VLLM_ENDPOINTS` (optional) | `.env` | Servers run outside `nodes.yaml` |
+| `IMAGE_ENDPOINTS` (optional) | `.env` | Image servers run outside `nodes.yaml` |
 
-`VLLM_PLACED` and `IMAGEGEN_PLACED` are written by the placement step of
-`setup.sh all` (`KLOUDCHAT_SKIP_SCHEDULER=1` skips it). Hand-run transcription
-servers go in `WHISPER_URLS`, hand-run image models in `IMAGEGEN_BACKENDS`
-([env reference](docs/env-reference.md#4-placement-results-written-by-the-scheduler)).
-`.env` belongs to the orchestrator; GPU nodes read their own `.env`, seeded
-from [`.env.node.example`](.env.node.example).
+`nodes.yaml` is described in [docs/models.md](docs/models.md#nodesyaml), with
+[nodes.example.yaml](nodes.example.yaml) as the template.
 
-At least one of an OpenRouter key or a vLLM node is required.
+`NODE_ENDPOINTS`, `NODE_IMAGE_ENDPOINTS` and `NODE_HOSTS` in `.env` are written
+from `nodes.yaml`; do not edit them. `.env` belongs to the orchestrator; a GPU
+node reads its own `.env`, seeded from [`.env.node.example`](.env.node.example).
+At least one of an OpenRouter key or a GPU node is required.
 
-### Preparing a GPU node
+## GPU nodes
+
+`nodes.yaml` (untracked) is the single description of what runs where. The
+orchestrator works over SSH: it pushes the repository to each node, runs
+`scripts/node.sh` there, renders each node's `compose.node.yml` and starts it.
 
 ```bash
-./scripts/install-vllm.sh          # vLLM image, GPU runtime check, gpu-exporter
-./scripts/download-vllm-models.sh  # weights this card can serve
-./scripts/download-vllm-models.sh bge-m3 bge-reranker-v2-m3  # head node
-./scripts/download-vllm-models.sh qwen3.8-flash-next-nvfp4   # pool node (Flash)
-./scripts/manage-vllm-omni.sh download z-image-turbo  # optional: a strict-local image model
+./scripts/setup.sh nodes install          # images and gpu-exporter
+./scripts/setup.sh nodes download         # weights for each node
+./scripts/setup.sh nodes check            # dry-run on free memory
+./scripts/setup.sh nodes check --offline  # dry-run on declared specs
+./scripts/setup.sh nodes check --live     # start, measure, remove
+./scripts/setup.sh nodes apply            # converge, re-register
+./scripts/setup.sh nodes status           # containers, health, cards
 ```
 
-Every model a GPU node serves, transcription included, is a vLLM container.
-With `VLLM_NODES` filled in, `setup.sh all` runs the installer on each node
-over SSH; model downloads run on the node itself.
+`--node <id|host>` narrows any of them to one node. Only models in
+[`kloudllm/models.yaml`](kloudllm/models.yaml) can be placed; flags beyond the
+catalogue's go in the instance's `args` in `nodes.yaml`. The dry-run and the
+live check are in [docs/gpu-memory.md](docs/gpu-memory.md).
 
-The downloader inspects the card first: weights that need more memory than the
-card has, or a card outside the supported set, are refused with the reason.
+Every model server requires `NODE_API_KEY` on `/v1` (vLLM's `--api-key`);
+`/health` and `/metrics` stay open for the health check and the metrics shim.
+Keep the node ports reachable from the orchestrator only.
 
 ## Layout
 
 ```
-docker-compose.yml           gateway + tools + LiteLLM (composed by profiles)
-docker-compose.vllm.yml      what a GPU node serves: every vLLM service
-docker-compose.vllm-omni.yml self-hosted image models (vllm-omni)
-.env.example                 orchestrator settings (copied to .env by gen-env.sh)
-.env.node.example            GPU node settings (the node's .env)
-docs/                        operator documentation
-scheduler/                   model placement (its own README inside)
-scripts/                     setup · config generation · node install · operations
-services/                    one directory per service: Dockerfile, source, config
+docker-compose.yml               gateway, LiteLLM + DB, metrics-shim, portal
+docker-compose.gpu-exporter.yml  hardware metrics on a GPU node
+nodes.example.yaml               template for nodes.yaml
+kloudllm/                        catalogue, dry-run, render, apply (python -m)
+kloudllm/models.yaml             every model a node can run
+.env.example                     orchestrator settings
+.env.node.example                GPU node settings
+scripts/                         setup, node, keys, config generation
+services/                        one directory per service, incl. vllm
+portal/                          users' portal (FastAPI, read-only)
+docs/                            operator documentation
 ```
-
-### Profiles
-
-`COMPOSE_PROFILES` in `.env` decides what comes up.
-
-| Profile | Services |
-|---|---|
-| `tools` | gateway · web search · document fetch · code execution · deep research · GPU metrics |
-| `models` | LiteLLM and its database |
-| `whisper` | transcription shim. `setup.sh` enables it once the model is placed |
-| `index` | retrieval index (pgvector) and its shim |
-| `ocr` | text from scanned pages and document photos (CPU) |
-| `imagegen` | shim for self-hosted image models. `setup.sh` enables it once `IMAGEGEN_BACKENDS` is set |
-
-The default is `tools,models`. To put tools on one machine and models on
-another, enable only the profile each machine needs: the UI accepts a
-different address per capability.
 
 ## Operations
 
 ```bash
-./scripts/setup.sh up            # restart the stack only (no node install, no placement)
-./scripts/setup.sh stop|start    # stop / resume containers, data preserved
-./scripts/setup.sh urls          # integration addresses and per-capability status
-./scripts/setup.sh clean         # destructive: removes containers and runtime data
+./scripts/setup.sh up             # (re)start the stack, no node work
+./scripts/setup.sh config         # regenerate LiteLLM config
+./scripts/setup.sh stop|start     # stop / resume, data kept
+./scripts/setup.sh clean          # destructive: containers and data
 
-./scripts/setup.sh scheduler plan     # compute placement (changes nothing)
-./scripts/setup.sh scheduler apply    # apply it
-./scripts/manage-vllm.sh status       # GPU node status (every vLLM service)
-./scripts/manage-vllm-omni.sh status   # image models on this node
-
-./scripts/manage.sh user usage        # LiteLLM usage and budgets
+./scripts/manage.sh app create --name <app>   # team and key
+./scripts/manage.sh app rotate --name <app>   # new key, old revoked
+./scripts/manage.sh user usage                # spend vs budgets
 ```
 
 `manage.sh` reaches LiteLLM through the gateway
-(`http://localhost:<GATEWAY_PORT>/litellm`; override with `LITELLM_URL`). Every
-script prints its usage when run without arguments.
+(`http://localhost:<GATEWAY_PORT>/litellm`; override with `LITELLM_URL`) with
+the master key, which stays with the operator. Every script prints its usage
+with `--help`.
 
 ## Supported environments
 
-| Environment | Behaviour |
+| Environment | Models |
 |---|---|
 | Linux amd64, no GPU | OpenRouter only |
-| Linux amd64 + RTX 5090 / RTX PRO 5000 Blackwell / RTX PRO 6000 Blackwell | Local GPU with OpenRouter fallback |
-| Linux arm64, GB10 | Local GPU with OpenRouter fallback |
-| Any other card, AMD / ROCm, Apple, macOS, Windows | Not supported. OpenRouter only |
+| Linux amd64, RTX 5090 | Local and OpenRouter |
+| Linux amd64, RTX PRO 5000 / 6000 Blackwell | Local and OpenRouter |
+| Linux arm64, GB10 | Local and OpenRouter |
+| Other GPUs, ROCm, macOS, Windows | OpenRouter only |
 
-The default local lineup is `qwen3.8-27b` (chat, vision, coding, deep
-research), `qwen3.8-flash` (quality and judging, a GB10 or RTX PRO 6000 node to
-itself), `bge-m3` and `bge-reranker-v2-m3` (retrieval) and `whisper-large-v3`
-(transcription). Image models (`z-image-turbo`, `qwen-image-2512`,
-`qwen-image-edit-2511`) are opt-in through `VLLM_MODELS`; see
-[docs/models.md](docs/models.md). Local serving is
-NVIDIA-only; the download and manage scripts refuse any other card and the
-scheduler places nothing there. 32 GiB usable is the floor. A chat model that
-does not fit is delegated to OpenRouter; embedding, reranking, transcription
-and self-hosted image models have no external fallback.
+The catalogue holds `qwen3.8-27b` and `qwen3.8-flash` (chat), `bge-m3`
+(embedding), `bge-reranker-v2-m3` (rerank), `whisper-large-v3`
+(transcription), `z-image-turbo`, `qwen-image-2512` and `qwen-image-edit-2511`
+(image) and `qwen3-tts` (speech); see [docs/models.md](docs/models.md).
 
 ## Documentation
 
-- [`docs/`](docs/): prerequisites, environment variables, models, tools, troubleshooting
-- [`scheduler/README.md`](scheduler/README.md): how placement is decided
+- [`docs/`](docs/): prerequisites, settings, models, GPU memory, API,
+  troubleshooting
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): layout, checks, conventions
 - [`SECURITY.md`](SECURITY.md): threat model and how to report a vulnerability
 

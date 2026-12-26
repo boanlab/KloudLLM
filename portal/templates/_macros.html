@@ -1,0 +1,19 @@
+{% macro price(m) -%}
+{%- if m.local -%}<span class="free">무료</span>
+{%- elif m.price_request -%}${{ '%g' % m.price_request }}/건
+{%- elif m.free -%}<span class="free">무료</span>
+{%- else -%}${{ '%g' % m.price_in }} / ${{ '%g' % m.price_out }}
+{%- endif -%}
+{%- endmacro %}
+{% macro ctx(n) -%}
+{%- if n -%}{{ '%dK' % (n // 1024) if n >= 1024 else n }}{%- else -%}–{%- endif -%}
+{%- endmacro %}
+{% macro code(lang, text, label='') -%}
+<div class="code">
+  {% if label %}<div class="code-label">{{ label }}</div>{% endif %}
+  <div class="code-box">
+    <button class="copy" type="button">복사</button>
+    <pre><code class="lang-{{ lang }}">{{ text }}</code></pre>
+  </div>
+</div>
+{%- endmacro %}

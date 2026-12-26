@@ -1,220 +1,227 @@
 # GPU memory guide
 
-What fits on which GPU, and how much VRAM each model occupies. Read this when
-sizing a node or diagnosing an OOM.
+Whether a node's models fit, how the dry-run decides it, and how much each
+model occupies. Read this when writing `nodes.yaml`, sizing a node, or
+diagnosing an OOM.
 
-> Figures cover every placeable model in `scheduler/models.yaml`, deployed or not. The
-> self-hosted image models (vllm-omni) are sized by weights and activation, with no
-> context; see [models](models.md#self-hosted-image-models).
+```bash
+# calculated, against the node's free memory
+./scripts/setup.sh nodes check [--node <id>]
+# calculated, against nodes.yaml's card_memory
+./scripts/setup.sh nodes check --offline
+# start, measure, remove
+./scripts/setup.sh nodes check --live [--node <id>] [--on <id>]
+```
+
+`nodes check` is `python3 -m kloudllm check`; it changes nothing on the nodes
+unless `--live`.
+
+## The calculated dry-run
+
+### Capacity
+
+- **Default**: reads the node over SSH (`nvidia-smi`, `/proc/meminfo`,
+  checkpoints under `models_root`, running containers). Budget per card: card
+  memory less the reserve, less memory held on that card by processes outside
+  this project (anything not in a `kloudllm-*` container).
+- **`--offline`**: reads `gpu`, `cards` and `card_memory` from `nodes.yaml`
+  (`card_memory` required). Budget per card: card memory less the reserve.
+
+The reserve is 8% of the card, clamped to 1–8 GiB; on GB10 (unified memory,
+`nvidia-smi` reports `[N/A]`) it is 12 GiB of system RAM for the OS
+(`kloudllm/inventory.py::_UNIFIED_RESERVE_BYTES`).
+
+### Need per instance
+
+`kloudllm/sizing.py`:
+
+```
+per card = weights / tensor_parallel + activation + KV / kv_shards
+KV       = (bytes per token x max_len + sliding bytes per sequence)
+           x sessions x 1.10
+```
+
+- Weights: measured on the node over SSH when the checkpoint is there, else
+  estimated from `config.json` (node, local cache under
+  `~/.cache/kloudllm/models`, or the Hub with `HF_TOKEN`); a catalogue
+  `weight` overrides both.
+- KV in fp8, on KV-bearing layers only; sliding-window layers cost a flat
+  amount per sequence. `kv_shards` is `min(tensor_parallel, kv heads)`, 1 for MLA.
+- Activation: 10 GiB for a generate runner, 2 GiB for pooling, capped at 12% of
+  the card; a catalogue `activation` overrides.
+- Pooling and vllm-omni models hold no KV: weights plus activation.
+- `max_len` is the instance's, else the catalogue's, else the native context;
+  `sessions` is `concurrent_sessions` (instance, else catalogue, default 4).
+
+### Charge
+
+Each vLLM instance is charged its `--gpu-memory-utilization` share of the card:
+the instance's `gpu_util`, else the catalogue's, else the estimate rounded up
+to 0.01 (0.05–0.95). vllm-omni instances are charged their need. An instance
+without `cards` is charged on cards `0..tensor_parallel-1`, as vLLM takes them
+with every card visible.
+
+Outcomes:
+
+- **A card's charges exceed its budget**: shown as
+  `✗ card N: ... charged, ... available`. The node does not fit; `apply`
+  refuses it without `--force`.
+- **Wrong card class or architecture, cards the node lacks, weights missing,
+  `max_len` above native**: `✗` under the instance. The node does not fit.
+- **A declared `gpu_util` below the estimate**: a `·` note. Fits; vLLM serves
+  fewer concurrent sequences than assumed.
+- **No `cards` on a multi-card node**: a `·` note. Fits; takes card 0 (and
+  up).
+
+```
+$ KLOUDLLM_NODES_FILE=nodes.example.yaml \
+    python3 -m kloudllm check --offline --node 11
+■ 11 (ops@10.0.0.11) — pro6000, 1 x 96 GiB [declared]
+  INSTANCE                 CARDS   PORT  MAX_LEN  UTIL    NEED   TAKES  STATE
+  qwen3.8-27b              0       8001   131072  0.66   39.9G   63.1G
+  bge-m3                   0       8003     8192  0.05    3.7G    4.8G
+  bge-reranker-v2-m3       0       8009     8192  0.05    3.7G    4.8G
+  whisper-large-v3         0       9000      448  0.14   10.2G   13.4G
+  card 0: 86.0 / 88.0 GiB
+  → fits
+```
+
+`NEED` is the estimate, `TAKES` what the card is charged; `STATE` says
+`running` for an instance already up on the node.
+
+The exit status is 0 when every checked node fits, 1 otherwise.
+
+## The live check
+
+`check --live` starts the node's instances for real, measures them and removes
+them again:
+
+1. The calculated dry-run runs first; a node that does not fit is skipped
+   unless `--force`.
+2. The target is the node itself, or another node with `--on <id>` (needs
+   `--node`): same cards, ports and flags, on a node that is free. A target
+   already serving `kloudllm-*` containers is refused; the check needs the
+   cards to itself.
+3. `compose.check.yml` is rendered under project `kloudllm-check`
+   (containers `kloudllm-check-<name>`, host ports +10000) and started.
+4. Waits for every `/health` (`--timeout`, 1800 s); a container that exits is
+   reported with the tail of its log.
+5. Reads the KV cache vLLM sized from `/metrics`
+   (`vllm:cache_config_info`: `num_gpu_blocks × block_size` tokens) and prints
+   concurrency as tokens / `max_len`.
+6. Sends one small request per instance (chat, embeddings, rerank, a second
+   of silence to transcription, a 512×512 picture); speech and image editing
+   are checked by health only. `--no-request` skips this.
+7. Removes the project and `compose.check.yml`, whatever happened; `--keep`
+   leaves it running.
+
+One line per instance: how long it took to become healthy, the KV cache in
+tokens and as sequences of `max_len`, and the request's result.
 
 ## The lineup
 
-| Model | Quant | Weights | Role |
+| Model | Quant | Weights | Notes |
 |---|---|---:|---|
-| `qwen3.8-27b` (Qwen3.8-27B) | NVFP4 | **21.3 GiB** (measured) | Chat. Dense, vision, 262144 context, MTP speculative decoding |
-| `qwen3.8-flash` (Qwen3.8-Flash-Next) | NVFP4 body, FP8 PLE table | **78.3 GiB** resident (measured; 124 GB on disk) | Quality and judging. MoE, 131072 here, MTP. A GB10 (util 0.81) or RTX PRO 6000 (util 0.92) node to itself |
-| `bge-m3` | BF16 | **~2 GiB** | Retrieval embeddings. Pooling, shares a card |
-| `bge-reranker-v2-m3` | BF16 | **2.1 GiB** (measured) | Retrieval reranking. Pooling, shares a card |
-| `whisper-large-v3` | FP16 | **3.1 GiB** (measured) | Transcription |
+| `qwen3.8-27b` | NVFP4 | **21.3 GiB** (measured) | Dense, vision, 262144 context, MTP 5 |
+| `qwen3.8-flash` | NVFP4 + FP8 table | **78.3 GiB** resident (measured) | MoE, 131072 context, MTP 2 |
+| `bge-m3` | BF16 | **~2 GiB** | Pooling, shares a card |
+| `bge-reranker-v2-m3` | BF16 | **2.1 GiB** (measured) | Pooling, shares a card |
+| `whisper-large-v3` | FP16 | **3.1 GiB** (measured) | 448-token decoder window |
+| `z-image-turbo` | BF16 | 24 GiB declared (~31 GB on disk) | vllm-omni, plus 2 GiB activation |
+| `qwen-image-2512` | BF16 | 53 GiB declared (~54 GB on disk) | vllm-omni, plus 2 GiB activation |
+| `qwen-image-edit-2511` | BF16 | 56 GiB declared (~58 GB on disk) | vllm-omni, plus 2 GiB activation |
+| `qwen3-tts` | BF16 | 4.5 GiB declared | vllm-omni, plus 5 GiB activation (its two stages) |
 
-- NVFP4, FP8 and BF16/FP16 all execute on every supported card (GB10,
-  RTX 5090, RTX PRO 5000, RTX PRO 6000).
-- Weight figures are `safetensors` totals on disk. The scheduler measures them
-  over SSH (`model_metadata`); `models.yaml` carries a `weight:` override only
-  when that measurement is wrong. Flash-Next declares one: its 48 GiB FP8 PLE
-  table is outside the GPU budget. On GB10 it is mapped from the checkpoint
-  files (vllm#58439, `checkpoint_mapped`) and lives in the page cache; on a
-  discrete card it sits in pinned host RAM, so the node needs 64 GiB of system
-  memory (`lib.sh::VLLM_FLASHNEXT_MIN_RAM_GB`); the downloader refuses the
-  checkpoint below that, and the planner seats a model only where its
-  checkpoint is.
-- Overestimating a weight makes the planner delegate; underestimating produces
-  an OOM at startup.
+- `qwen3.8-flash` is an NVFP4 body with an FP8 PLE table, 124 GB on disk. It
+  takes a GB10 (util 0.81) or an RTX PRO 6000 (util 0.92) to itself.
+- NVFP4, FP8 and BF16/FP16 execute on every supported card (GB10, RTX 5090,
+  RTX PRO 5000, RTX PRO 6000).
+- Flash-Next declares its `weight`: its 48 GiB FP8 PLE table is outside the GPU
+  budget, mapped from the checkpoint files on GB10 (page cache) and pinned in
+  host RAM on a discrete card.
+- Overestimating a weight fails a fit that would work; underestimating
+  produces an OOM at startup. The live check settles it.
+- `qwen3-tts` passes `gpu_memory_utilization` 0.06 and 0.04 to its two stages
+  through `--stage-overrides` (5.7 + 3.8 GiB on a 95.6 GiB card); the fractions
+  are of the card, so on a smaller card raise them in the instance's `args`.
 
 ## KV cost
 
-Only 16 of the 64 layers in `qwen3.8-27b` carry KV; the other 48 are linear
-attention with fixed-size state. `qwen3.8-flash` holds KV on 12 of 48
-layers.
-
 | Model | KV per token (fp8) | 128K | 256K |
 |---|---:|---:|---:|
-| `qwen3.8-27b` | **32 KiB** | 4.0 GiB | 8.0 GiB |
-| `qwen3.8-flash` | **12 KiB** | 1.5 GiB | 3.0 GiB |
+| `qwen3.8-27b` | **32 KiB** (16 of 64 layers) | 4.0 GiB | 8.0 GiB |
+| `qwen3.8-flash` | **12 KiB** (12 of 48 layers) | 1.5 GiB | 3.0 GiB |
 
-Measured on GB10, from vLLM's `GPU KV cache size` line:
+Measured on GB10, from vLLM's KV cache size:
 
 | Model | util | KV tokens | Concurrency |
 |---|---:|---:|---|
 | `qwen3.8-27b` | 0.56 | 993K | **3.8** sessions at 256K (MTP 5) |
-| `qwen3.8-flash` | 0.81 | 773K | **5.9** sessions at 128K (MTP 2); about 15 GB of node memory left for the PLE page cache |
+| `qwen3.8-flash` | 0.81 | 773K | **5.9** sessions at 128K (MTP 2) |
 
-Pooling models hold no KV: `planner.kv_bytes` returns 0 and the charge is
-weights plus activation.
+At util 0.81, `qwen3.8-flash` leaves about 15 GB of node memory for the PLE
+page cache.
 
-## Runtime overhead
+KV is what remains of `gpu_util × card` after weights and runtime overhead.
+Measured on GB10 for `qwen3.8-27b` at util 0.56: budget 68.1 GiB, weights
+21.3 GiB, KV 30.3 GiB, overhead 16.5 GiB with the MTP draft head and its KV.
+`qwen3.8-flash` measured 6 GiB of overhead (non-torch 2.6, activation 3.0, CUDA
+graph 0.4), its declared `activation`.
 
-KV is what remains of `gpu_util × VRAM` after weights and runtime overhead. The
-planner charges 10 GiB for a generate runner (`planner.ACTIVATION_BYTES`) and 2
-GiB for a pooling one (`POOLING_ACTIVATION_BYTES`), capped at 12% of the card
-(`ACTIVATION_MAX_FRACTION`); a model can declare its own (`activation` in
-`models.yaml`), as `qwen3.8-flash` does with 6 GiB (measured on GB10:
-non-torch 2.6, activation 3.0, CUDA graph 0.4). Measured on GB10 for
-`qwen3.8-27b` at util 0.56: budget 68.1 GiB, weights 21.3 GiB, KV 30.3 GiB
-(993K tokens), overhead 16.5 GiB with the MTP draft head and its KV.
+If the utilisation of co-resident containers sums past 1.0, whichever starts
+last gets only the remainder; on unified memory the OS and page cache need
+their share too. The dry-run's per-card sum is what prevents it.
 
-If the utilisation figures of co-resident containers sum past 1.0, whichever
-starts last gets only the remainder; on unified-memory nodes the OS and page
-cache need their share too.
+## Per card class
 
-## Per node class
+For `qwen3.8-27b` at the native 262144, the need is weights + activation +
+8.8 GiB of KV per concurrent session.
 
-The planner seats a model only at its context floor or above. For
-`qwen3.8-27b` the floor is the native 262144, so the need is weights +
-activation + 8.8 GiB of KV per concurrent 256K session (admission margin
-1.10), against the card minus its reserve (8%, clamped to 1–8 GiB; 12 GiB on
-unified memory).
+| Card | Memory | `qwen3.8-27b` | `qwen3.8-flash` |
+|---|---:|---|---|
+| RTX 5090 | 32 G | ✗ at 256K | ✗ |
+| RTX PRO 5000 | 48 G | ○ 1 session | ✗ |
+| RTX PRO 6000 | 96 G | ○ 4 sessions | ○ alone, 2 sessions |
+| GB10 | 128 G (unified) | ○ 4 sessions | ○ alone, 8 sessions |
 
-| Node | VRAM | `qwen3.8-27b` | `qwen3.8-flash` | Notes |
-|---|---:|---|---|---|
-| RTX 5090 | 32 G | ✗ | ✗ | 29.4 GiB of capacity against the 27B's 33.9 GiB need; the 27B is delegated. Retrieval and transcription fit |
-| PRO 5000 | 48 G | ○ 1 session | ✗ | The 27B alone |
-| PRO 6000 | 96 G | ○ 4 sessions | ○ alone, 2 sessions | Flash-Next needs the card to itself |
-| GB10 | 128 G (unified) | ○ 4 sessions | ○ alone, 8 sessions | System RAM less the 12 GiB reserve |
+- **RTX 5090**: 29.4 GiB of budget against a 33.9 GiB need for one session;
+  use a shorter `max_len`. Retrieval and transcription fit.
+- **GB10**: the budget is system RAM less the 12 GiB reserve.
 
-Sessions are the planner's sizing assumption (`concurrent_sessions`, default
-4), halved down to what the card holds.
+### Several cards
 
-- GB10 is unified memory, so `nvidia-smi` reports free VRAM as `[N/A]`. The
-  planner takes the total from `/proc/meminfo` and subtracts 12 GiB for the OS
-  (`scheduler/inventory.py::_UNIFIED_RESERVE_BYTES` and
-  `lib.sh::UNIFIED_RESERVE_GB`; the two must agree).
-- GPU memory held by processes outside this stack (anything not in a `vllm-*`
-  container) is measured per card from `nvidia-smi` and charged to the card
-  holding it. A card classified `unsupported` holds nothing; the plan notes
-  it.
-- A node with more than one card is packed per card. `gpu_util` is a fraction
-  of one device; the scheduler assigns device ordinals and writes them as
-  `VLLM_<PREFIX>_DEVICES`. Compose uses it twice: as the `device_ids` of the
-  container's GPU reservation, which decides the cards, and as
-  `NVIDIA_VISIBLE_DEVICES`. The reservation has to carry it: Docker's nvidia
-  driver sets `NVIDIA_VISIBLE_DEVICES` from the reservation after the
-  service's own environment, so a `count: all` reservation hands every card to
-  every container whatever the environment says. Not `CUDA_VISIBLE_DEVICES`:
-  it has no value meaning "every card", and on GB10 it fails engine init. An
-  unpinned node gets `all`, which as `device_ids` is what `count: all` sends.
-- `qwen3.8-flash` needs a node to itself and is a pool model, one instance per
-  pool node: the head node holds the 27B, retrieval and transcription.
+Each instance pins its cards with `cards: [..]`. Compose uses them twice: as
+the `device_ids` of the container's GPU reservation, which decides the cards,
+and as `NVIDIA_VISIBLE_DEVICES`. The reservation has to carry them: Docker's
+nvidia driver sets `NVIDIA_VISIBLE_DEVICES` from the reservation after the
+service's own environment, so a `count: all` reservation hands every card to
+the container. An instance without `cards` gets `count: all`.
 
-## Image models (vllm-omni)
+A two-card 96 GiB image node, as in `nodes.example.yaml`:
 
-The self-hosted image models (`docker-compose.vllm-omni.yml`) are catalogued like
-the rest: a model in `VLLM_MODELS` is placed by the scheduler, charged its
-`weight` plus activation on one card; one run by hand is charged from the memory
-`nvidia-smi` shows. Each omni container pins its own cards, so a two-card 96 GiB
-node can be split by `cards` in `site.yaml` or by hand:
-
-| Model | Weights | Role |
-|---|---:|---|
-| `z-image-turbo` | ~31 GB on disk, ~25 GiB while serving | Fast text-to-image |
-| `qwen-image-2512` | ~54 GB on disk | Text-to-image, better layout |
-| `qwen-image-edit-2511` | ~58 GB on disk | Image editing: an input picture plus an instruction |
-
-Target placement on a node with two 96 GiB cards:
-
-| Card | Holds | Approximate weights |
+| Card | Holds | Charged |
 |---|---|---:|
-| GPU 0 | `qwen-image-2512` + `z-image-turbo` | 54 + 31 GB, one card |
-| GPU 1 | `qwen-image-edit-2511` | 58 GB, the rest of the card is activation headroom |
+| 0 | `qwen-image-2512` + `z-image-turbo` | 55 + 26 GiB |
+| 1 | `qwen-image-edit-2511` + `qwen3-tts` | 58 + 9.5 GiB |
 
-```bash
-# the node's .env
-VLLM_OMNI_QWENIMAGE_DEVICES=0
-VLLM_OMNI_ZIMAGE_DEVICES=0
-VLLM_OMNI_QWENIMAGEEDIT_DEVICES=1
-```
+## Tuning
 
-Each variable is the `device_ids` of that container's GPU reservation, as for
-the scheduler's services above. After changing one, recreate the containers
-and check where they landed:
+Per instance in `nodes.yaml`, over the catalogue:
 
-```bash
-./scripts/manage-vllm-omni.sh up --recreate
-./scripts/manage-vllm-omni.sh status      # "cards 0", "cards 0", "cards 1"
-nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv
-```
-
-A container whose status shows `cards all` holds a `count: all` reservation and
-sees every card; CUDA then puts it on GPU 0. `up --recreate` applies the variables.
-
-The edit model's 58 GB estimate is the checkpoint size; the figure while
-serving is measured on the node and is not part of the scheduler's plan. On a
-node that also takes scheduled models, start the omni containers before
-`scheduler apply`; a node given to the image models is listed in
-`VLLM_NODES_HOLD` and the scheduler leaves it alone.
-
-### Speech model (qwen3-tts)
-
-`qwen3-tts` (`omni-qwen3-tts`, `runner: speech`) is charged like a picture model:
-`weight` 4.5 GiB (talker 3.57 GiB plus the 0.64 GiB speech tokenizer on disk, rounded
-up) and `activation` 5 GiB, 9.5 GiB on one card. The activation figure is the budget
-of its two vllm-omni stages: the service passes `gpu_memory_utilization` 0.06 and 0.04
-(`VLLM_OMNI_QWEN3TTS_STAGE0_UTIL` / `_STAGE1_UTIL`) through `--stage-overrides`, which
-on a 95.6 GiB card is 5.7 + 3.8 GiB. The bundled 0.3 per stage would claim 57 GiB, and
-the fractions are of the card, so on a smaller card raise them. Worked placement:
-[qwen3-tts-placement.md](qwen3-tts-placement.md).
-
-## Tuning knobs
-
-Normally nobody sets these. The placement step of `setup.sh all`
-(`python3 -m scheduler apply`) measures node capacity, computes `MAX_LEN` and
-`GPU_UTIL` per model, and writes them into that node's `.env` (see
-[scheduler](../scheduler/README.md)). The values below are the `.env.node.example`
-and compose defaults used when placement is skipped
-(`KLOUDCHAT_SKIP_SCHEDULER=1`).
-
-| Variable | Default | Role |
-|---|---|---|
-| `VLLM_QWEN27B_GPU_UTIL` | `0.55` | 21.3 GiB of weights plus KV, mm-budget and cudagraph capture |
-| `VLLM_QWEN27B_MAX_LEN` | `262144` | Native context |
-| `VLLM_QWEN27B_MAX_BATCHED_TOKENS` | `16384` | Lower bound for the vision mm-budget |
-| `VLLM_QWEN27B_SPEC_TOKENS` | `5` | MTP draft tokens per step |
-| `VLLM_QWEN27B_MAX_NUM_SEQS` | `128` | The hybrid conv-state cache bounds CUDA-graph capture; unset, capture OOMs |
-| `VLLM_QWENFLASH_GPU_UTIL` / `_MAX_LEN` | `0.81` / `131072` | 78.3 GiB of weights, 6.0 GiB of overhead and a 14.6 GiB KV pool (773K tokens); the rest of the node is page cache for the PLE table |
-| `VLLM_QWENFLASH_MAX_BATCHED_TOKENS` / `_MAX_NUM_SEQS` | `16384` / `16` | 16 matches the concurrency-gate cap |
-| `VLLM_QWENFLASH_SPEC_TOKENS` | `2` | MTP draft tokens per step; the checkpoint has one MTP layer |
-| `VLLM_QWENFLASH_ENGRAM` | (empty) | PLE table storage; see [env reference](env-reference.md) |
-| `VLLM_QWENFLASH_KV_OFFLOAD_GB` | (empty) | KV blocks in host RAM, GiB; off when empty. Host RAM, so outside `GPU_UTIL` |
-| `VLLM_BGEM3_GPU_UTIL` / `_MAX_LEN` | `0.08` / `8192` | Compose defaults |
-| `VLLM_RERANK_GPU_UTIL` / `_MAX_LEN` | `0.06` / `8192` | Compose defaults |
-| `VLLM_WHISPER_GPU_UTIL` / `_MAX_LEN` | `0.14` / `448` | Compose defaults; 448 is the decoder window |
-
-- `*_MAX_LEN` on the node is what vLLM serves. `gen-litellm-config.sh`
-  discovers `max_model_len` from each node's `/v1/models` and emits it per
-  deployment; only when discovery fails does `CTX_FALLBACK` (32768) apply.
-- `manage-vllm.sh up` without a service name starts every vLLM whose weights
-  are on the node. On a shared card that can sum the utilisation fractions
-  past 1.0. When driving a node by hand, name the service.
-- Parsers and `--kv-cache-dtype fp8` are set in `docker-compose.vllm.yml`.
-  Healthcheck `start_period` is 600 s for the chat services (1500 s for
-  Flash-Next, which loads in about 15 minutes) and 120 s for pooling and
-  transcription; `unhealthy` inside that window is normal.
-
-## Transcription (STT)
-
-`openai/whisper-large-v3` served by vLLM as `vllm-whisper`, placed and sized
-like every other model.
-
-| | |
+| Field | Effect |
 |---|---|
-| Weights | **3.1 GiB** measured (the repository ships several serialisations; vLLM reads one) |
-| Context | 448, the decoder window. Longer clips are split by the server |
-| Placement | `head-first`, priority 4, below `bge-m3`: losing embeddings turns retrieval lexical, losing this one turns dictation off |
-| Sessions | `concurrent_sessions: 4` |
+| `gpu_util` | `--gpu-memory-utilization`; what the card is charged |
+| `max_len` | `--max-model-len`; LiteLLM reads it as `max_input_tokens` |
+| `concurrent_sessions` | Sessions the estimate assumes; does not limit vLLM |
+| `args` | e.g. `[--max-num-seqs, "64"]` after the catalogue's flags |
 
-The placement is written to `VLLM_PLACED` as `whisper-large-v3=URL`. With no
-entry there and no `WHISPER_URLS` (no room, or no GPU node), dictation is off:
-audio is never sent to OpenRouter.
+The catalogue sets for `qwen3.8-27b`: `--max-num-batched-tokens 16384` (the
+vision mm-budget's lower bound), `--max-num-seqs 128` (the hybrid conv-state
+cache bounds CUDA-graph capture; unset, capture OOMs), MTP 5; for
+`qwen3.8-flash`: `--max-num-seqs 16`, matching its `max_inflight`, MTP 2.
+Health-check `start_period` is 600 s for the 27B, 1500 s for Flash-Next (it
+loads in about 15 minutes) and 120 s for pooling and transcription;
+`unhealthy` inside that window is normal.
 
 ## Throughput
 

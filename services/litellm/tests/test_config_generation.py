@@ -14,7 +14,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 GENERATOR = ROOT / "scripts" / "gen-litellm-config.sh"
-FALLBACK_MARKER = "  # >>> KLOUDCHAT_FALLBACKS_START"
+FALLBACK_MARKER = "  # >>> KLOUDLLM_FALLBACKS_START"
 BASH = shutil.which("bash") or "bash"
 
 
@@ -65,15 +65,15 @@ def _fake_curl(bin_dir: Path) -> None:
               *whisper.test*/v1/models)
                 printf '%s\n' '{"data":[{"id":"local/whisper-large-v3","max_model_len":448}]}' ;;
               *openrouter.ai/api/v1/endpoints/zdr*)
-                serve "${KC_FAKE_OR_ZDR:-}" ;;
+                serve "${KLOUDLLM_FAKE_OR_ZDR:-}" ;;
               *openrouter.ai/api/v1/models/*/endpoints*)
                 slug="${url#*api/v1/models/}"; slug="${slug%/endpoints*}"
-                serve "${KC_FAKE_OR_ENDPOINTS_DIR:-/nonexistent}/$(printf '%s' "$slug" | sed 's#/#__#g').json" ;;
+                serve "${KLOUDLLM_FAKE_OR_ENDPOINTS_DIR:-/nonexistent}/$(printf '%s' "$slug" | sed 's#/#__#g').json" ;;
               *openrouter.ai/api/v1/models)
-                if [ -n "${KC_FAKE_OR_CATALOGUE:-}" ]; then serve "$KC_FAKE_OR_CATALOGUE"; fi
+                if [ -n "${KLOUDLLM_FAKE_OR_CATALOGUE:-}" ]; then serve "$KLOUDLLM_FAKE_OR_CATALOGUE"; fi
                 printf '%s\n' '{"data":[]}' | { if [ -n "$out" ]; then cat > "$out"; else cat; fi; } ;;
               *openrouter.ai*)
-                if [ -n "${KC_FAKE_OR_CATALOGUE:-}" ]; then cat "$KC_FAKE_OR_CATALOGUE"
+                if [ -n "${KLOUDLLM_FAKE_OR_CATALOGUE:-}" ]; then cat "$KLOUDLLM_FAKE_OR_CATALOGUE"
                 else printf '%s\n' '{"data":[]}'; fi ;;
               *) exit 22 ;;
             esac
@@ -90,12 +90,12 @@ def _base_config(store_prompts: str | None = "false") -> str:
     return textwrap.dedent(
         f"""\
         model_list:
-          # >>> KLOUDCHAT_AUTOGEN_START
-          # <<< KLOUDCHAT_AUTOGEN_END
+          # >>> KLOUDLLM_AUTOGEN_START
+          # <<< KLOUDLLM_AUTOGEN_END
         router_settings:
-          # >>> KLOUDCHAT_FALLBACKS_START
+          # >>> KLOUDLLM_FALLBACKS_START
           fallbacks: []
-          # <<< KLOUDCHAT_FALLBACKS_END
+          # <<< KLOUDLLM_FALLBACKS_END
         general_settings:
           master_key: os.environ/LITELLM_MASTER_KEY
           store_model_in_db: false
@@ -114,7 +114,6 @@ def _run_generator(
     include_all_classes: bool = False,
     dry_run: bool = True,
     store_prompts: str | None = "false",
-    whisper_urls: str | None = None,
     extra_env: dict[str, str] | None = None,
     env_values: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
@@ -127,13 +126,10 @@ def _run_generator(
 
     values = {
         "OPENROUTER_API_KEY": "test-openrouter-key" if with_openrouter else "",
+        "NODE_API_KEY": "node-test-key",
         "VLLM_ENDPOINTS": ",".join(
             (["qwen3.8-27b=http://qwen.test:8000"] if with_vllm else [])
             + (["bge-m3=http://bge.test:8000"] if include_all_classes else [])
-        ),
-        "WHISPER_URLS": (
-            whisper_urls if whisper_urls is not None
-            else ("" if include_all_classes else "http://whisper.test:9000")
         ),
     }
     values.update(env_values or {})
@@ -143,8 +139,8 @@ def _run_generator(
     env = os.environ.copy()
     env.update(
         {
-            "KLOUDCHAT_ENV_FILE": str(env_file),
-            "KLOUDCHAT_LITELLM_CONFIG_FILE": str(config_file),
+            "KLOUDLLM_ENV_FILE": str(env_file),
+            "KLOUDLLM_LITELLM_CONFIG_FILE": str(config_file),
             "PATH": f"{bin_dir}:{env['PATH']}",
             **(extra_env or {}),
         }
@@ -176,62 +172,33 @@ def _parse_dry_run(output: str) -> tuple[list[dict], list[dict]]:
 
 
 @pytest.mark.parametrize(
-    ("with_vllm", "with_openrouter", "normal_boundary", "has_strict", "has_fallback"),
-    [
-        (False, False, None, False, False),
-        # No vLLM URL: the model registers under its OpenRouter slug, not local/.
-        (False, True, None, False, False),
-        (True, False, "self_hosted", True, False),
-        (True, True, "hybrid", True, True),
-    ],
+    ("with_vllm", "with_openrouter"),
+    [(False, False), (False, True), (True, False), (True, True)],
 )
-def test_local_and_strict_aliases_follow_deployment_topology(
-    tmp_path: Path,
-    with_vllm: bool,
-    with_openrouter: bool,
-    normal_boundary: str | None,
-    has_strict: bool,
-    has_fallback: bool,
+def test_local_and_twin_follow_deployment_and_key(
+    tmp_path: Path, with_vllm: bool, with_openrouter: bool
 ) -> None:
-    result, _ = _run_generator(
-        tmp_path,
-        with_vllm=with_vllm,
-        with_openrouter=with_openrouter,
-    )
+    """local/<id> exactly where a server runs it; the OpenRouter twin wherever there is a
+    key, visible, and named by the local entry; no router fallbacks either way."""
+    result, _ = _run_generator(tmp_path, with_vllm=with_vllm, with_openrouter=with_openrouter)
     models, fallbacks = _parse_dry_run(result.stdout)
     by_name = {model["model_name"]: model for model in models}
 
-    normal = by_name.get("local/qwen3.8-27b")
-    assert (normal is not None) is (normal_boundary is not None)
-    if normal is not None:
-        info = normal["model_info"]
-        assert info["kchat_data_boundary"] == normal_boundary
-        assert info["kchat_strict_local"] is False
-        assert info["kchat_privacy_only"] is False
-
-    strict = by_name.get("strict-local/qwen3.8-27b")
-    assert (strict is not None) is has_strict
-    if strict is not None:
-        assert strict["litellm_params"]["model"] == "hosted_vllm/local/qwen3.8-27b"
-        assert strict["model_info"]["kchat_data_boundary"] == "self_hosted"
-        assert strict["model_info"]["kchat_strict_local"] is True
-        assert strict["model_info"]["kchat_privacy_only"] is True
-
-    # The OpenRouter slug is the hidden failover twin behind a local deployment,
-    # or the visible only route without one; never both.
+    local = by_name.get("local/qwen3.8-27b")
+    assert (local is not None) is with_vllm
+    if local is not None:
+        params, info = local["litellm_params"], local["model_info"]
+        assert params["model"] == "hosted_vllm/local/qwen3.8-27b"
+        assert params["api_key"] == "os.environ/NODE_API_KEY"
+        assert info["input_cost_per_token"] == 0 and info["output_cost_per_token"] == 0
+        assert info.get("kloudllm_openrouter_twin") == ("qwen/qwen3.8-27b" if with_openrouter else None)
     twin = by_name.get("qwen/qwen3.8-27b")
     assert (twin is not None) is with_openrouter
     if twin is not None:
-        assert twin["model_info"]["kchat_data_boundary"] == "external"
-        assert twin["model_info"].get("kchat_hidden", False) is with_vllm
-        # A visible route declares the tool support the local alias would have.
-        if not with_vllm:
-            assert twin["model_info"]["supports_function_calling"] is True
-            assert twin["model_info"]["supports_tool_choice"] is True
-
-    fallback_sources = {source for mapping in fallbacks for source in mapping}
-    assert ("local/qwen3.8-27b" in fallback_sources) is has_fallback
-    assert not any(source.startswith("strict-local/") for source in fallback_sources)
+        assert "kloudllm_hidden" not in twin["model_info"]
+        assert twin["model_info"]["supports_function_calling"] is True
+        assert twin["model_info"]["input_cost_per_token"] > 0
+    assert fallbacks == []
 
 
 def test_the_27b_deployment_defaults_to_a_presence_penalty(tmp_path: Path) -> None:
@@ -239,25 +206,8 @@ def test_the_27b_deployment_defaults_to_a_presence_penalty(tmp_path: Path) -> No
     result, _ = _run_generator(tmp_path, with_vllm=True, with_openrouter=True)
     models, _ = _parse_dry_run(result.stdout)
     by_name = {model["model_name"]: model for model in models}
-
-    for alias in ("local/qwen3.8-27b", "strict-local/qwen3.8-27b"):
-        assert by_name[alias]["litellm_params"]["presence_penalty"] == 1.0
+    assert by_name["local/qwen3.8-27b"]["litellm_params"]["presence_penalty"] == 1.0
     assert "presence_penalty" not in by_name["qwen/qwen3.8-27b"]["litellm_params"]
-
-
-@pytest.mark.parametrize(("value", "expected"), [("", None), ("0.5", 0.5), ("high", None)])
-def test_the_27b_presence_penalty_follows_the_override(
-    tmp_path: Path, value: str, expected: float | None
-) -> None:
-    result, _ = _run_generator(
-        tmp_path,
-        with_vllm=True,
-        with_openrouter=False,
-        extra_env={"KC_QWEN27B_PRESENCE_PENALTY": value},
-    )
-    models, _ = _parse_dry_run(result.stdout)
-    params = {m["model_name"]: m["litellm_params"] for m in models}["local/qwen3.8-27b"]
-    assert params.get("presence_penalty") == expected
 
 
 _WITH_FLASH = {"VLLM_ENDPOINTS": "qwen3.8-27b=http://qwen.test:8000,qwen3.8-flash=http://flash.test:8004"}
@@ -270,74 +220,9 @@ def test_the_flash_deployment_defaults_to_a_temperature(tmp_path: Path) -> None:
     )
     models, _ = _parse_dry_run(result.stdout)
     by_name = {model["model_name"]: model for model in models}
-
-    for alias in ("local/qwen3.8-flash", "strict-local/qwen3.8-flash"):
-        assert by_name[alias]["litellm_params"]["temperature"] == 0.4
-    for name in ("local/qwen3.8-27b", "strict-local/qwen3.8-27b", "qwen/qwen3.8-flash"):
+    assert by_name["local/qwen3.8-flash"]["litellm_params"]["temperature"] == 0.4
+    for name in ("local/qwen3.8-27b", "qwen/qwen3.8-flash"):
         assert "temperature" not in by_name[name]["litellm_params"]
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"), [("", None), ("0.7", 0.7), ("0", 0), ("warm", None), ("-1", None)]
-)
-def test_the_flash_temperature_follows_the_override(
-    tmp_path: Path, value: str, expected: float | None
-) -> None:
-    result, _ = _run_generator(
-        tmp_path,
-        with_vllm=True,
-        with_openrouter=False,
-        env_values=_WITH_FLASH,
-        extra_env={"KC_QWENFLASH_TEMPERATURE": value},
-    )
-    models, _ = _parse_dry_run(result.stdout)
-    by_name = {m["model_name"]: m["litellm_params"] for m in models}
-    for alias in ("local/qwen3.8-flash", "strict-local/qwen3.8-flash"):
-        assert by_name[alias].get("temperature") == expected
-    if value in ("warm", "-1"):
-        assert f"temperature '{value}' for qwen3.8-flash is not a number" in result.stderr
-
-
-@pytest.mark.parametrize("with_vllm", [True, False])
-def test_local_alias_never_carries_an_external_boundary(
-    tmp_path: Path, with_vllm: bool
-) -> None:
-    """A local/ alias is never registered with an external data boundary."""
-    result, _ = _run_generator(
-        tmp_path, with_vllm=with_vllm, with_openrouter=True, include_all_classes=True
-    )
-    models, _ = _parse_dry_run(result.stdout)
-
-    assert models
-    external_locals = [
-        model["model_name"]
-        for model in models
-        if model["model_name"].startswith("local/")
-        and (model.get("model_info") or {}).get("kchat_data_boundary") == "external"
-    ]
-    assert external_locals == []
-
-
-def test_every_generated_model_class_declares_its_boundary(tmp_path: Path) -> None:
-    result, _ = _run_generator(
-        tmp_path,
-        with_vllm=True,
-        with_openrouter=True,
-        include_all_classes=True,
-    )
-    models, _ = _parse_dry_run(result.stdout)
-
-    assert models
-    for model in models:
-        info = model.get("model_info") or {}
-        assert info.get("kchat_data_boundary") in {"self_hosted", "hybrid", "external"}
-        assert isinstance(info.get("kchat_strict_local"), bool)
-        assert isinstance(info.get("kchat_privacy_only"), bool)
-
-    by_name = {model["model_name"]: model for model in models}
-    assert by_name["strict-local/bge-m3"]["model_info"]["kchat_data_boundary"] == "self_hosted"
-    assert "text-embedding-3-small" not in by_name and "local/bge-m3" not in by_name
-    assert by_name["strict-local/qwen3.8-27b"]["model_info"]["kchat_strict_local"] is True
 
 
 def test_regeneration_disables_existing_prompt_storage_without_losing_config(
@@ -355,6 +240,7 @@ def test_regeneration_disables_existing_prompt_storage_without_losing_config(
     assert generated["general_settings"]["store_prompts_in_spend_logs"] is False
     assert generated["litellm_settings"]["drop_params"] is True
     assert "model_list" in generated
+    assert generated["router_settings"]["fallbacks"] == []
 
 
 def test_regeneration_adds_missing_prompt_storage_guard(tmp_path: Path) -> None:
@@ -378,42 +264,74 @@ def test_config_example_disables_prompt_and_response_storage() -> None:
     assert config["general_settings"]["store_prompts_in_spend_logs"] is False
 
 
-def test_a_transcription_backend_registers_strict_local_only(tmp_path: Path) -> None:
-    """WHISPER_URLS set: strict-local/<id> behind whisper-shim, no local/ alias, no OpenRouter route."""
-    result, _ = _run_generator(
-        tmp_path, with_vllm=True, with_openrouter=True,
-        whisper_urls="http://whisper.test:9000",
-    )
-    models, fallbacks = _parse_dry_run(result.stdout)
-    stt = [
-        m for m in models
-        if (m.get("model_info") or {}).get("mode") == "audio_transcription"
-        or "whisper" in m["model_name"] or "voxtral" in m["model_name"]
-    ]
-    assert [m["model_name"] for m in stt] == ["strict-local/whisper-large-v3"]
-    entry = stt[0]
-    assert entry["litellm_params"]["api_base"] == "http://whisper-shim:9000/v1"
-    assert entry["litellm_params"]["model"] == "openai/whisper-large-v3"
-    info = entry["model_info"]
-    assert info["kchat_data_boundary"] == "self_hosted"
-    assert info["kchat_strict_local"] is True and info["kchat_privacy_only"] is True
-    assert not any("whisper" in k for mapping in fallbacks for k in mapping)
+_EVERY_KIND = {
+    "NODE_ENDPOINTS": (
+        "whisper-large-v3=http://whisper.test:9000,bge-m3=http://bge.test:8003,"
+        "bge-reranker-v2-m3=http://rerank.test:8009,qwen3-tts=http://tts.test:8094"
+    ),
+    "NODE_IMAGE_ENDPOINTS": (
+        "z-image-turbo=http://img.test:8091,qwen-image-edit-2511=http://img.test:8093"
+    ),
+}
 
 
-@pytest.mark.parametrize("whisper_urls", ["", " , "])
-def test_no_transcription_backend_registers_no_audio_route_at_all(
-    tmp_path: Path, whisper_urls: str
-) -> None:
-    """Nothing routes a recording anywhere, OpenRouter included."""
+def test_every_kind_of_local_model_registers_on_its_standard_route(tmp_path: Path) -> None:
+    """Transcription, speech, embedding, rerank and image models all register as local/<id>,
+    straight to the node, with the node key and zero cost."""
     result, _ = _run_generator(
-        tmp_path, with_vllm=True, with_openrouter=True, whisper_urls=whisper_urls,
+        tmp_path, with_vllm=True, with_openrouter=True, env_values=_EVERY_KIND,
     )
     models, _ = _parse_dry_run(result.stdout)
-    assert not [
-        m["model_name"] for m in models
-        if "voxtral" in m["model_name"] or "whisper" in m["model_name"]
-        or (m.get("model_info") or {}).get("mode") == "audio_transcription"
-    ]
+    by_name = {m["model_name"]: m for m in models}
+    expected = {
+        "local/whisper-large-v3": ("openai/local/whisper-large-v3", "http://whisper.test:9000/v1", "audio_transcription"),
+        "local/qwen3-tts": ("openai/local/qwen3-tts", "http://tts.test:8094/v1", "audio_speech"),
+        "local/bge-m3": ("hosted_vllm/local/bge-m3", "http://bge.test:8003/v1", "embedding"),
+        "local/bge-reranker-v2-m3": ("hosted_vllm/local/bge-reranker-v2-m3", "http://rerank.test:8009/v1", "rerank"),
+        "local/z-image-turbo": ("openai/local/z-image-turbo", "http://img.test:8091/v1", "image_generation"),
+        "local/qwen-image-edit-2511": ("openai/local/qwen-image-edit-2511", "http://img.test:8093/v1", "image_generation"),
+    }
+    for name, (model, base, mode) in expected.items():
+        entry = by_name[name]
+        assert entry["litellm_params"]["model"] == model
+        assert entry["litellm_params"]["api_base"] == base
+        assert entry["litellm_params"]["api_key"] == "os.environ/NODE_API_KEY"
+        assert entry["model_info"]["mode"] == mode
+        assert entry["model_info"]["input_cost_per_token"] == 0
+        assert "kloudllm_openrouter_twin" not in entry["model_info"]
+    assert by_name["local/z-image-turbo"]["model_info"]["kloudllm_draws_images"] is True
+    assert by_name["local/qwen-image-edit-2511"]["model_info"]["kloudllm_edits_images"] is True
+
+
+def test_a_model_on_several_nodes_registers_one_entry_per_server(tmp_path: Path) -> None:
+    result, _ = _run_generator(
+        tmp_path, with_vllm=False, with_openrouter=False,
+        env_values={
+            "NODE_IMAGE_ENDPOINTS": "z-image-turbo=http://gpu-1:8091,z-image-turbo=http://gpu-2:8091",
+            "IMAGE_ENDPOINTS": "z-image-turbo=http://gpu-3:8091",
+        },
+    )
+    models, _ = _parse_dry_run(result.stdout)
+    bases = sorted(m["litellm_params"]["api_base"] for m in models if m["model_name"] == "local/z-image-turbo")
+    assert bases == ["http://gpu-1:8091/v1", "http://gpu-2:8091/v1", "http://gpu-3:8091/v1"]
+
+
+def test_an_unlisted_model_in_an_image_list_registers_as_an_image_model(tmp_path: Path) -> None:
+    result, _ = _run_generator(
+        tmp_path, with_vllm=False, with_openrouter=False,
+        env_values={"IMAGE_ENDPOINTS": "my-painter=http://paint.test:8091"},
+    )
+    models, _ = _parse_dry_run(result.stdout)
+    entry = next(m for m in models if m["model_name"] == "local/my-painter")
+    assert entry["litellm_params"]["model"] == "openai/local/my-painter"
+    assert entry["model_info"]["mode"] == "image_generation"
+    assert entry["model_info"]["kloudllm_draws_images"] is True
+
+
+def test_no_server_registers_no_local_model(tmp_path: Path) -> None:
+    result, _ = _run_generator(tmp_path, with_vllm=False, with_openrouter=True)
+    models, _ = _parse_dry_run(result.stdout)
+    assert not [m for m in models if m["model_name"].startswith("local/")]
 
 
 def test_an_openrouter_model_that_takes_an_effort_says_so(tmp_path: Path) -> None:
@@ -429,78 +347,23 @@ def test_an_openrouter_model_that_takes_an_effort_says_so(tmp_path: Path) -> Non
     ]}))
     result, _ = _run_generator(
         tmp_path, with_vllm=False, with_openrouter=True,
-        extra_env={"KC_FAKE_OR_CATALOGUE": str(catalogue)},
+        extra_env={"KLOUDLLM_FAKE_OR_CATALOGUE": str(catalogue)},
     )
     models, _ = _parse_dry_run(result.stdout)
     by_name = {model["model_name"]: model["model_info"] for model in models}
 
     flash = by_name["z-ai/glm-5.3-flash"]
     assert flash["supports_reasoning"] is True
-    assert flash["kchat_reasoning_efforts"] == ["max", "high", "low"]
-    assert flash["kchat_reasoning_default"] == "max"
-    assert flash["kchat_reasoning_mandatory"] is True
+    assert flash["kloudllm_reasoning_efforts"] == ["max", "high", "low"]
+    assert flash["kloudllm_reasoning_default"] == "max"
+    assert flash["kloudllm_reasoning_mandatory"] is True
     # No effort in the catalogue: nothing claimed
     assert "supports_reasoning" not in by_name["z-ai/glm-5.3"]
-    assert "kchat_reasoning_efforts" not in by_name["z-ai/glm-5.3"]
-
-
-def test_each_self_hosted_image_backend_is_registered_inside_the_boundary(tmp_path: Path) -> None:
-    """Every name in IMAGEGEN_BACKENDS becomes a strict-local image model behind the shim only."""
-    result, _ = _run_generator(
-        tmp_path, with_vllm=True, with_openrouter=True,
-        env_values={"IMAGEGEN_BACKENDS": "z-image-turbo=http://gpu-2:8092, local/flux2-klein-4b=http://gpu-2:8093"},
-    )
-    models, _ = _parse_dry_run(result.stdout)
-    shim = [m for m in models if "imagegen-shim" in str(m["litellm_params"].get("api_base"))]
-    images = {m["model_name"]: m for m in shim}
-    assert set(images) == {"strict-local/z-image-turbo", "strict-local/flux2-klein-4b"}
-    # No local/ alias: nothing could route such a picture to OpenRouter
-    assert not [m for m in models if m["model_name"] in {"local/z-image-turbo", "local/flux2-klein-4b"}]
-    for name, entry in images.items():
-        # The shim is addressed by the bare model name
-        assert entry["litellm_params"]["model"] == f"openai/{name.split('/', 1)[1]}"
-        assert entry["litellm_params"]["api_base"] == "http://imagegen-shim:9100/v1"
-        info = entry["model_info"]
-        assert info["mode"] == "image_generation"
-        assert info["kchat_data_boundary"] == "self_hosted" and info["kchat_strict_local"] is True
-        assert info["kchat_privacy_only"] is True
-
-
-def test_an_image_model_on_several_nodes_is_registered_once(tmp_path: Path) -> None:
-    result, _ = _run_generator(
-        tmp_path, with_vllm=True, with_openrouter=True,
-        env_values={"IMAGEGEN_BACKENDS": (
-            "z-image-turbo=http://gpu-1:8091,local/z-image-turbo=http://gpu-2:8091,"
-            "qwen-image-2512=http://gpu-1:8092,z-image-turbo=http://gpu-3:8091"
-        )},
-    )
-    models, _ = _parse_dry_run(result.stdout)
-    names = [m["model_name"] for m in models if "imagegen-shim" in str(m["litellm_params"].get("api_base"))]
-    assert sorted(names) == ["strict-local/qwen-image-2512", "strict-local/z-image-turbo"]
-
-
-def test_image_models_the_scheduler_placed_register_like_hand_run_ones(tmp_path: Path) -> None:
-    """IMAGEGEN_PLACED and IMAGEGEN_BACKENDS are one list; a name in both is one model."""
-    result, _ = _run_generator(
-        tmp_path, with_vllm=True, with_openrouter=True,
-        env_values={
-            "IMAGEGEN_BACKENDS": "z-image-turbo=http://gpu-1:8091",
-            "IMAGEGEN_PLACED": "z-image-turbo=http://gpu-2:8091,qwen-image-edit-2511=http://gpu-2:8093",
-        },
-    )
-    models, _ = _parse_dry_run(result.stdout)
-    names = [m["model_name"] for m in models if "imagegen-shim" in str(m["litellm_params"].get("api_base"))]
-    assert sorted(names) == ["strict-local/qwen-image-edit-2511", "strict-local/z-image-turbo"]
-
-
-def test_no_image_backend_registers_no_local_image_model(tmp_path: Path) -> None:
-    result, _ = _run_generator(tmp_path, with_vllm=True, with_openrouter=True)
-    models, _ = _parse_dry_run(result.stdout)
-    assert not [m for m in models if "imagegen-shim" in str(m["litellm_params"].get("api_base"))]
+    assert "kloudllm_reasoning_efforts" not in by_name["z-ai/glm-5.3"]
 
 
 def _catalogue() -> list[dict]:
-    return yaml.safe_load((ROOT / "scheduler" / "models.yaml").read_text())["models"]
+    return yaml.safe_load((ROOT / "kloudllm" / "models.yaml").read_text())["models"]
 
 
 def _chat_entries() -> list[dict]:
@@ -511,23 +374,22 @@ def _chat_entries() -> list[dict]:
 
 
 def test_every_chat_model_in_the_catalogue_registers_from_its_endpoint(tmp_path: Path) -> None:
-    """A catalogue chat model named in VLLM_ENDPOINTS gets both aliases, its cap and its twin."""
+    """A catalogue chat model named in NODE_ENDPOINTS registers with its cap and names its twin."""
     entries = _chat_entries()
     endpoints = ",".join(f"{e['id']}=http://down-{i}.test:8000" for i, e in enumerate(entries))
     result, _ = _run_generator(
         tmp_path, with_vllm=False, with_openrouter=True,
-        env_values={"VLLM_ENDPOINTS": endpoints},
+        env_values={"NODE_ENDPOINTS": endpoints},
     )
-    models, fallbacks = _parse_dry_run(result.stdout)
+    models, _ = _parse_dry_run(result.stdout)
     by_name = {m["model_name"]: m for m in models}
-    sources = {k: v for mapping in fallbacks for k, v in mapping.items()}
     for e in entries:
-        for alias in (f"local/{e['id']}", f"strict-local/{e['id']}"):
-            entry = by_name[alias]
-            assert entry["litellm_params"]["model"] == f"hosted_vllm/local/{e['id']}"
-            assert entry["model_info"]["kchat_max_inflight"] == e.get("max_inflight", 256)
+        entry = by_name[f"local/{e['id']}"]
+        assert entry["litellm_params"]["model"] == f"hosted_vllm/local/{e['id']}"
+        assert entry["model_info"]["kloudllm_max_inflight"] == e.get("max_inflight", 256)
         if e.get("openrouter"):
-            assert sources[f"local/{e['id']}"] == [e["openrouter"]]
+            assert entry["model_info"]["kloudllm_openrouter_twin"] == e["openrouter"]
+            assert e["openrouter"] in by_name
 
 
 def test_an_unlisted_model_found_at_a_bare_endpoint_registers_as_chat(tmp_path: Path) -> None:
@@ -536,18 +398,15 @@ def test_an_unlisted_model_found_at_a_bare_endpoint_registers_as_chat(tmp_path: 
         tmp_path, with_vllm=False, with_openrouter=True,
         env_values={"VLLM_ENDPOINTS": "http://other.test:8000, http://qwen.test:8000"},
     )
-    models, fallbacks = _parse_dry_run(result.stdout)
+    models, _ = _parse_dry_run(result.stdout)
     by_name = {m["model_name"]: m for m in models}
 
     other = by_name["local/Other-7B"]
     assert other["litellm_params"]["model"] == "hosted_vllm/Org/Other-7B"
     assert other["model_info"]["max_input_tokens"] == 32768 - 4096
-    assert other["model_info"]["kchat_max_inflight"] == 256
-    assert by_name["strict-local/Other-7B"]["model_info"]["kchat_strict_local"] is True
-    assert "local/Other-7B" not in {k for mapping in fallbacks for k in mapping}
-    # The catalogue model behind the other URL keeps its twin as fallback only
+    assert other["model_info"]["kloudllm_max_inflight"] == 256
+    assert "kloudllm_openrouter_twin" not in other["model_info"]
     assert by_name["local/qwen3.8-27b"]["litellm_params"]["presence_penalty"] == 1.0
-    assert by_name["qwen/qwen3.8-27b"]["model_info"]["kchat_hidden"] is True
 
 
 def test_an_unreachable_bare_endpoint_is_skipped_and_a_named_one_kept(tmp_path: Path) -> None:
@@ -561,15 +420,15 @@ def test_an_unreachable_bare_endpoint_is_skipped_and_a_named_one_kept(tmp_path: 
     assert "gone.test:8000" in result.stderr
 
 
-def test_the_schedulers_placements_register(tmp_path: Path) -> None:
+def test_the_node_endpoints_register(tmp_path: Path) -> None:
     result, _ = _run_generator(
         tmp_path, with_vllm=False, with_openrouter=False,
-        env_values={"VLLM_PLACED": "qwen3.8-27b=http://qwen.test:8000,bge-m3=http://bge.test:8000"},
+        env_values={"NODE_ENDPOINTS": "qwen3.8-27b=http://qwen.test:8000,bge-m3=http://bge.test:8000"},
     )
     models, _ = _parse_dry_run(result.stdout)
     by_name = {m["model_name"]: m for m in models}
     assert by_name["local/qwen3.8-27b"]["model_info"]["max_input_tokens"] == 65536 - 4096
-    assert by_name["strict-local/bge-m3"]["model_info"]["mode"] == "embedding"
+    assert by_name["local/bge-m3"]["model_info"]["mode"] == "embedding"
 
 
 def _exclude_catalogue(tmp_path: Path) -> Path:
@@ -593,7 +452,7 @@ def _registered_names(
         env_values["OR_MODEL_EXCLUDE"] = exclude
     result, _ = _run_generator(
         tmp_path, with_vllm=False, with_openrouter=True, env_values=env_values,
-        extra_env={"KC_FAKE_OR_CATALOGUE": str(_exclude_catalogue(tmp_path))},
+        extra_env={"KLOUDLLM_FAKE_OR_CATALOGUE": str(_exclude_catalogue(tmp_path))},
     )
     models, _ = _parse_dry_run(result.stdout)
     return {m["model_name"] for m in models}, result.stderr
@@ -644,14 +503,14 @@ def test_excluded_openrouter_models_are_not_registered(
 def test_only_the_allowed_providers_register_by_default(tmp_path: Path) -> None:
     result, _ = _run_generator(
         tmp_path, with_vllm=True, with_openrouter=True,
-        extra_env={"KC_FAKE_OR_CATALOGUE": str(_exclude_catalogue(tmp_path))},
+        extra_env={"KLOUDLLM_FAKE_OR_CATALOGUE": str(_exclude_catalogue(tmp_path))},
     )
     models, _ = _parse_dry_run(result.stdout)
     names = {m["model_name"] for m in models}
     providers = {n.split("/")[0] for n in names}
     assert providers <= {
         "qwen", "deepseek", "anthropic", "google", "moonshotai", "nvidia", "openai",
-        "perplexity", "x-ai", "z-ai", "bytedance-seed", "meta-llama", "mistralai", "local", "strict-local",
+        "perplexity", "x-ai", "z-ai", "bytedance-seed", "meta-llama", "mistralai", "local",
     }
     assert {"nvidia/nemotron-3.5-super-vl", "anthropic/claude-fable-5.2",
             "bytedance-seed/seedream-5-0-flash", "local/qwen3.8-27b"} <= names
@@ -685,7 +544,7 @@ def test_excluding_free_models_keeps_the_paid_twin(tmp_path: Path) -> None:
     result, _ = _run_generator(
         tmp_path, with_vllm=False, with_openrouter=True,
         env_values={"OR_MODEL_EXCLUDE": "*:free"},
-        extra_env={"KC_FAKE_OR_CATALOGUE": str(catalogue)},
+        extra_env={"KLOUDLLM_FAKE_OR_CATALOGUE": str(catalogue)},
     )
     models, _ = _parse_dry_run(result.stdout)
     by_name = {m["model_name"]: m for m in models}
@@ -716,7 +575,7 @@ def test_open_models_register_with_catalogue_capabilities(tmp_path: Path) -> Non
     result, _ = _run_generator(
         tmp_path, with_vllm=False, with_openrouter=True,
         env_values={"OR_PROVIDER_ALLOW": "", "OR_MODEL_EXCLUDE": "*:free"},
-        extra_env={"KC_FAKE_OR_CATALOGUE": str(catalogue)},
+        extra_env={"KLOUDLLM_FAKE_OR_CATALOGUE": str(catalogue)},
     )
     models, _ = _parse_dry_run(result.stdout)
     by_name = {m["model_name"]: m["model_info"] for m in models}
@@ -751,7 +610,7 @@ def test_mistral_qwen_and_kimi_models_register_without_free_variants(tmp_path: P
     result, _ = _run_generator(
         tmp_path, with_vllm=False, with_openrouter=True,
         env_values={"OR_PROVIDER_ALLOW": "", "OR_MODEL_EXCLUDE": "*:free"},
-        extra_env={"KC_FAKE_OR_CATALOGUE": str(catalogue)},
+        extra_env={"KLOUDLLM_FAKE_OR_CATALOGUE": str(catalogue)},
     )
     models, _ = _parse_dry_run(result.stdout)
     by_name = {m["model_name"]: m["model_info"] for m in models}
@@ -776,7 +635,7 @@ def test_excluded_models_leave_the_team_allowlist(tmp_path: Path) -> None:
     env.write_text("OPENROUTER_API_KEY=k\nOR_PROVIDER_ALLOW=*\nOR_MODEL_EXCLUDE=tencent/*\n")
     out = subprocess.run(
         [BASH, "-c", f'source "{ROOT}/scripts/lib.sh"; litellm_chat_models_csv'],
-        env={**os.environ, "KLOUDCHAT_ENV_FILE": str(env), "ENV_FILE": str(env)},
+        env={**os.environ, "KLOUDLLM_ENV_FILE": str(env), "ENV_FILE": str(env)},
         cwd=ROOT, text=True, capture_output=True, check=False,
     )
     assert out.returncode == 0, out.stderr
@@ -803,7 +662,7 @@ def test_one_model_served_under_two_names_keeps_every_replica(tmp_path: Path) ->
     )
     models, _ = _parse_dry_run(result.stdout)
     served = sorted(
-        m["litellm_params"]["model"] for m in models if m["model_name"] == "strict-local/bge-m3"
+        m["litellm_params"]["model"] for m in models if m["model_name"] == "local/bge-m3"
     )
     assert served == ["hosted_vllm/BAAI/bge-m3", "hosted_vllm/local/bge-m3"]
 
@@ -825,32 +684,14 @@ def test_the_kv_cache_label_is_exactly_cache_dtype(tmp_path: Path, labels: str, 
     bin_dir.mkdir()
     curl = bin_dir / "curl"
     curl.write_text(
-        '#!/bin/sh\nprintf \'%s\\n\' "vllm:cache_config_info{$KC_LABELS} 1.0"\n'
+        '#!/bin/sh\nprintf \'%s\\n\' "vllm:cache_config_info{$KLOUDLLM_LABELS} 1.0"\n'
     )
     curl.chmod(curl.stat().st_mode | stat.S_IXUSR)
     out = subprocess.run(
         [BASH, "-c", f'source "{ROOT}/scripts/lib.sh"; vllm_discover_kv_cache http://x.test:8000'],
-        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "KC_LABELS": labels,
-             "KLOUDCHAT_ENV_FILE": str(tmp_path / "none")},
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "KLOUDLLM_LABELS": labels,
+             "KLOUDLLM_ENV_FILE": str(tmp_path / "none")},
         cwd=ROOT, text=True, capture_output=True, check=False,
     )
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == expected
-
-
-def test_a_self_hosted_speech_model_is_registered_strict_local_straight_to_the_node(tmp_path: Path) -> None:
-    """qwen3-tts: audio_speech to the node's /v1, no shim, no local/ alias, no OpenRouter twin."""
-    result, _ = _run_generator(
-        tmp_path, with_vllm=True, with_openrouter=True,
-        env_values={"VLLM_ENDPOINTS": "qwen3.8-27b=http://qwen.test:8000,qwen3-tts=http://tts.test:8094"},
-    )
-    models, _ = _parse_dry_run(result.stdout)
-    speech = [m for m in models if m["model_name"] == "strict-local/qwen3-tts"]
-    assert len(speech) == 1
-    params, info = speech[0]["litellm_params"], speech[0]["model_info"]
-    assert params["model"] == "openai/local/qwen3-tts"
-    assert params["api_base"] == "http://tts.test:8094/v1"
-    assert info["mode"] == "audio_speech"
-    assert info["kchat_data_boundary"] == "self_hosted" and info["kchat_strict_local"] is True
-    assert info["kchat_privacy_only"] is True
-    assert not [m for m in models if m["model_name"] == "local/qwen3-tts"]

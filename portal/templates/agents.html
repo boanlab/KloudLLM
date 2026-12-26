@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% from "_macros.html" import code %}
+{% block title %}에이전트 연동 · {{ site }}{% endblock %}
+{% block body %}
+<section class="hero">
+  <h1>에이전트 연동</h1>
+  <p>모델을 고르면 설정이 바뀐다. 키는 {{ key_contact }}에게 받는다.</p>
+</section>
+<form class="filters" method="get">
+  <label>주 모델
+    <select name="model" onchange="this.form.submit()">
+      {% for m in chats %}<option value="{{ m.name }}" {{ 'selected' if m.name == main }}>{{ m.name }}{{ ' (로컬)' if m.local }}</option>{% endfor %}
+    </select>
+  </label>
+  <label>가벼운 작업용 모델
+    <select name="small" onchange="this.form.submit()">
+      {% for m in chats %}<option value="{{ m.name }}" {{ 'selected' if m.name == small }}>{{ m.name }}</option>{% endfor %}
+    </select>
+  </label>
+  <noscript><button>적용</button></noscript>
+</form>
+<p class="sub">도구 호출을 지원하는 모델을 고른다.</p>
+
+<nav class="toc">{% for g in guides %}<a href="#{{ g.id }}">{{ g.name }}</a>{% endfor %}</nav>
+{% for g in guides %}
+<section class="guide" id="{{ g.id }}">
+  <h2>{{ g.name }}</h2>
+  <p>{{ g.intro }}</p>
+  {% for label, lang, text in g.steps %}{{ code(lang, text, label) }}{% endfor %}
+  {% if g.notes %}<ul class="notes">{% for n in g.notes %}<li>{{ n }}</li>{% endfor %}</ul>{% endif %}
+</section>
+{% endfor %}
+{% endblock %}

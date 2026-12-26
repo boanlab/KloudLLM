@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% from "_macros.html" import price, ctx %}
+{% block title %}모델 · {{ site }}{% endblock %}
+{% block body %}
+<section class="hero">
+  <h1>모델</h1>
+  <p><b>local/</b> 은 자체 GPU에서 무료, 나머지는 OpenRouter 가격으로 과금된다.</p>
+</section>
+
+<div class="filters" id="filters">
+  <input type="search" id="q" placeholder="모델 검색" autocomplete="off">
+  <div class="seg" data-filter="where">
+    <button data-v="" class="on">전체</button>
+    <button data-v="local">로컬</button>
+    <button data-v="remote">OpenRouter</button>
+  </div>
+  <select id="kind">
+    <option value="">모든 유형</option>
+    {% for k, label in kinds %}<option value="{{ k }}">{{ label }}</option>{% endfor %}
+  </select>
+  <select id="provider">
+    <option value="">모든 발행처</option>
+    {% for p in providers %}<option value="{{ p }}">{{ p }}</option>{% endfor %}
+  </select>
+  <label class="chk"><input type="checkbox" id="tools"> 도구 호출</label>
+  <label class="chk"><input type="checkbox" id="free"> 무료만</label>
+  <span class="count" id="count"></span>
+</div>
+
+<table class="models" id="models">
+  <thead><tr>
+    <th>모델</th><th>유형</th><th>상태</th><th class="num">컨텍스트</th><th class="num">가격 (입력/출력, $/1M)</th><th>특징</th>
+  </tr></thead>
+  <tbody>
+  {% for m in models %}
+  <tr data-name="{{ m.name }}" data-local="{{ 1 if m.local else 0 }}" data-kind="{{ m.kind }}"
+      data-provider="{{ m.provider }}" data-tools="{{ 1 if m.tools else 0 }}" data-free="{{ 1 if m.free else 0 }}">
+    <td>
+      <a class="mname" href="{{ prefix }}/models/{{ m.name }}">{{ m.name }}</a>
+      {% if m.twin %}<div class="sub">OpenRouter 버전: <a href="{{ prefix }}/models/{{ m.twin }}">{{ m.twin }}</a></div>{% endif %}
+      {% if m.twin_of %}<div class="sub">로컬 버전: <a href="{{ prefix }}/models/{{ m.twin_of }}">{{ m.twin_of }}</a></div>{% endif %}
+    </td>
+    <td><span class="tag kind-{{ m.kind }}">{{ m.kind_label }}</span></td>
+    <td class="state">{% if m.local %}<span class="st" data-model="{{ m.name }}"><i class="dot"></i><span>…</span></span>{% else %}<span class="st remote">OpenRouter</span>{% endif %}</td>
+    <td class="num">{{ ctx(m.context) }}</td>
+    <td class="num">{{ price(m) }}</td>
+    <td class="feat">
+      {% if m.local %}<span class="tag local">로컬</span>{% endif %}
+      {% if m.tools %}<span class="tag">도구</span>{% endif %}
+      {% if m.vision %}<span class="tag">비전</span>{% endif %}
+      {% if m.reasoning %}<span class="tag">추론</span>{% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if not models %}<p class="empty">등록된 모델이 없다.</p>{% endif %}
+{% endblock %}

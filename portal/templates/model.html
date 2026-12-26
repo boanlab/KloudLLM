@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% from "_macros.html" import price, ctx, code %}
+{% block title %}{{ model.name }} · {{ site }}{% endblock %}
+{% block body %}
+<p class="crumb"><a href="{{ prefix }}/">모델</a> / {{ model.name }}</p>
+<section class="hero">
+  <h1 class="mono">{{ model.name }}
+    <button class="copy inline" type="button" data-copy="{{ model.name }}">이름 복사</button></h1>
+  <p>
+    <span class="tag kind-{{ model.kind }}">{{ model.kind_label }}</span>
+    {% if model.local %}<span class="tag local">로컬 · 무료</span>
+      <span class="st" data-model="{{ model.name }}"><i class="dot"></i><span>…</span></span>
+    {% else %}<span class="tag">OpenRouter · {{ model.provider }}</span>{% endif %}
+  </p>
+</section>
+
+<div class="grid2">
+<dl class="facts">
+  <dt>엔드포인트</dt><dd><code>POST {{ model.route }}</code></dd>
+  {% if model.context %}<dt>입력 컨텍스트</dt><dd>{{ '{:,}'.format(model.context) }} 토큰</dd>{% endif %}
+  <dt>가격</dt><dd>{{ price(model) }}{% if not model.free and not model.price_request %} (입력/출력, $/1M 토큰){% endif %}</dd>
+  {% if model.kind == 'chat' %}<dt>도구 호출</dt><dd>{{ '지원' if model.tools else '–' }}</dd>{% endif %}
+  {% if model.vision %}<dt>이미지 입력</dt><dd>지원</dd>{% endif %}
+  {% if model.reasoning %}<dt>reasoning_effort</dt><dd>{{ model.reasoning | join(', ') }}</dd>{% endif %}
+  {% if model.local %}
+    <dt>서버</dt><dd>{{ model.servers | length }}대 <span class="sub" data-nodes="{{ model.name }}"></span></dd>
+    {% if model.gated and model.cap %}<dt>서버당 동시 처리</dt><dd>{{ model.cap }} 요청 (넘으면 429)</dd>{% endif %}
+    {% if model.engine %}<dt>엔진</dt><dd>{{ model.engine }}</dd>{% endif %}
+    {% if model.kv_cache %}<dt>KV 캐시</dt><dd>{{ model.kv_cache }}</dd>{% endif %}
+    {% if model.hf_repo %}<dt>가중치</dt><dd><a href="https://huggingface.co/{{ model.hf_repo }}" rel="noopener">{{ model.hf_repo }}</a></dd>{% endif %}
+  {% endif %}
+</dl>
+<div class="note">
+  {% if model.twin %}
+  <p><b>가득 차면</b> <code>429</code> (<code>local_saturated</code>). 잠시 뒤 재시도하거나
+  <a href="{{ prefix }}/models/{{ model.twin }}"><code>{{ model.twin }}</code></a>{% if twin %} ({{ price(twin) }}){% endif %} 로 보낸다 (외부 전송).</p>
+  {% elif model.gated %}
+  <p><b>가득 차면</b> <code>429</code> (<code>local_saturated</code>). <code>Retry-After</code> 초 뒤 재시도한다.</p>
+  {% elif model.twin_of %}
+  <p>로컬 버전: <a href="{{ prefix }}/models/{{ model.twin_of }}"><code>{{ model.twin_of }}</code></a> (무료, 내부 처리)</p>
+  {% elif not model.local %}
+  <p>외부(OpenRouter)에서 처리된다.</p>
+  {% endif %}
+  {% if not model.local and model.kind in ('image', 'audio') %}
+  <p><code>/v1/chat/completions</code> + <code>modalities</code> 로 부른다.</p>
+  {% endif %}
+  {% if model.kind == 'chat' %}<p><a href="{{ prefix }}/agents?model={{ model.name | urlencode }}">에이전트 연동 →</a></p>{% endif %}
+</div>
+</div>
+
+<h2>예시</h2>
+<div class="tabs">
+  <div class="tab-bar">{% for label, lang, text in examples %}<button type="button" class="{{ 'on' if loop.first }}" data-tab="{{ loop.index }}">{{ label }}</button>{% endfor %}</div>
+  {% for label, lang, text in examples %}
+  <div class="tab-pane {{ 'on' if loop.first }}" data-pane="{{ loop.index }}">{{ code(lang, text) }}</div>
+  {% endfor %}
+</div>
+{% endblock %}

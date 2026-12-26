@@ -19,8 +19,9 @@ secret_for() {
   case "$1" in
     # LiteLLM key convention: sk- prefix
     LITELLM_MASTER_KEY) echo "sk-$(gen_secret 32)" ;;
-    # Shared with KloudChat (KCHAT_TOOLS_GATEWAY_KEY); the gateway wants >= 32 chars
-    TOOLS_GATEWAY_KEY)  gen_secret 32 ;;
+    # The gateway wants >= 32 hex chars
+    METRICS_KEY)        gen_secret 32 ;;
+    NODE_API_KEY)       echo "node-$(gen_secret 24)" ;;
     *)                  gen_secret 16 ;;
   esac
 }
@@ -29,7 +30,6 @@ secret_for() {
 initialised_db() {
   case "$1" in
     LITELLM_DB_PASSWORD) [[ -d "${PROJECT_DIR}/data/litellm/postgres" ]] && echo "data/litellm/postgres" ;;
-    INDEX_DB_PASSWORD)   [[ -d "${PROJECT_DIR}/data/index/postgres" ]] && echo "data/index/postgres" ;;
   esac
   return 0
 }
@@ -91,8 +91,6 @@ chmod 600 "$ENV_FILE"
 
 ok ".env generated: ${ENV_FILE} (mode 600)"
 printf "  %s\n" "${generated[@]}" | sort
-for key in LITELLM_DB_PASSWORD INDEX_DB_PASSWORD; do
-  db="$(initialised_db "$key")"
-  [[ -n "$db" ]] && warn "${key}: ${db} keeps its old password — restore it from the backup or reset the database"
-done
+db="$(initialised_db LITELLM_DB_PASSWORD)"
+[[ -n "$db" ]] && warn "LITELLM_DB_PASSWORD: ${db} keeps its old password — restore it from the backup or reset the database"
 exit 0
