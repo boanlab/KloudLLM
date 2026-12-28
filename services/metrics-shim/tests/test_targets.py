@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from targets import discover, image_text  # noqa: E402
+
+
+def _shim_app():
+    """Load this service's app.py by path: other services also have an "app" module."""
+    pytest.importorskip("fastapi")
+    path = Path(__file__).resolve().parents[1] / "app.py"
+    spec = importlib.util.spec_from_file_location("metrics_shim_app", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 ENV = {
     "VLLM_ENDPOINTS": "qwen3.8-27b=http://172.29.52.2:8001,bge-m3=http://172.29.52.2:8003,"
@@ -100,8 +113,7 @@ def test_picture_models_from_nodes_yaml_are_targets_too():
 
 
 def test_a_node_label_carries_no_address():
-    import pytest
-    app = pytest.importorskip("app")
+    app = _shim_app()
     assert app.node_label("10.40.0.253") == "node-253"
     assert app.node_label("fd00::12") == "node-12"
     assert app.node_label("[fd00::12]") == "node-12"
@@ -109,8 +121,7 @@ def test_a_node_label_carries_no_address():
 
 
 def test_nodes_sharing_a_short_label_are_told_apart_without_the_address():
-    import pytest
-    app = pytest.importorskip("app")
+    app = _shim_app()
     nodes = ["10.0.0.11", "10.0.1.11", "10.0.0.12"]
     assert [app.unique_label(a, nodes) for a in nodes] == ["node-11-a", "node-11-b", "node-12"]
     assert app.node_label("::ffff:10.0.0.11") == "node-11"
