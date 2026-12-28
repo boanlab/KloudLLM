@@ -5,12 +5,15 @@ Only server URLs leave `litellm_params`, for the status poller.
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml
+
+log = logging.getLogger("portal.catalog")
 
 #: Kind → (label, route); OpenRouter image/audio models route to chat
 KINDS: dict[str, tuple[str, str]] = {
@@ -178,8 +181,10 @@ class Catalog:
         if stamp != self._stamp:
             try:
                 config = yaml.safe_load(self.config_path.read_text()) or {}
-            except (OSError, yaml.YAMLError):
-                config = {}
+            except (OSError, yaml.YAMLError) as e:
+                # not cached: a later chmod or rewrite is picked up
+                log.warning("cannot read %s: %s", self.config_path, e)
+                return self._models
             self._models = parse(config, _hf_repos(self.catalog_path))
             self._stamp = stamp
         return self._models

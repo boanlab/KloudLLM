@@ -35,14 +35,15 @@ SSH_FAILED: int = 255
 SSH_ATTEMPTS: int = 3
 
 
-def _ssh(host: str, cmd: str, *, timeout: int = 6) -> tuple[int, str, str]:
+def _ssh(host: str, cmd: str, *, timeout: int = 6,
+         attempts: int = SSH_ATTEMPTS) -> tuple[int, str, str]:
     """SSH, retried while the connection itself fails: (rc, stdout, stderr). Never raises."""
-    for attempt in range(SSH_ATTEMPTS):
+    for attempt in range(attempts):
         if attempt:
             time.sleep(attempt)
         try:
             r = subprocess.run(
-                ["ssh", "-o", "StrictHostKeyChecking=no",
+                ["ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes",
                  "-o", f"ConnectTimeout={timeout}",
                  "-o", "LogLevel=ERROR",
                  host, cmd],
@@ -66,11 +67,13 @@ def _probe_running_containers(host: str) -> Optional[set[str]]:
 
 
 def _probe_checkpoints(host: str, models_root: str) -> Optional[frozenset[str]]:
-    """Directories with a config.json or diffusers model_index.json; None if unreadable."""
+    """Directories with a config.json or diffusers model_index.json and no unfinished
+    node.sh download (``.kloudllm-downloading``); None if unreadable."""
     rc, out, _ = _ssh(
         host,
         f"for d in {shlex.quote(models_root)}/*/; do "
-        '{ [ -f "$d/config.json" ] || [ -f "$d/model_index.json" ]; } && basename "$d"; done; true',
+        '{ [ -f "$d/config.json" ] || [ -f "$d/model_index.json" ]; } '
+        '&& [ ! -e "$d/.kloudllm-downloading" ] && basename "$d"; done; true',
     )
     if rc != 0:
         return None
@@ -184,13 +187,25 @@ def probe_node(
     once = lambda: _probe_node_once(node_id, host, models_root=models_root)  # noqa: E731
     probe = once()
     attempts = max(0, retries)
-    while not probe.alive and attempts > 0:
+    # ssh itself failing was already retried; a retry would only repeat it
+    while not probe.alive and attempts > 0 and UNREACHABLE not in probe.raw_errors:
         attempts -= 1
         probe = once()
     return probe
 
 
+#: raw error of a node whose SSH connection itself fails
+UNREACHABLE = "unreachable over SSH"
+
+
 def _probe_node_once(node_id: str, host: str, *, models_root: Optional[str] = None) -> NodeProbe:
+    # one connection test first, so a dead node costs one timeout, not one per probe
+    rc, _, err = _ssh(host, "true", attempts=2)
+    if rc == SSH_FAILED or rc == 124:
+        detail = (err or "").strip().splitlines()[-1:] or [""]
+        return NodeProbe(spec=NodeSpec(node_id=node_id, hostname=host, gpu_class="unknown",
+                                       total_vram_bytes=0),
+                         alive=False, raw_errors=(UNREACHABLE, *filter(None, detail)))
     errors: list[str] = []
     listed = _probe_running_containers(host)
     if listed is None:

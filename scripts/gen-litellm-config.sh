@@ -334,9 +334,9 @@ fi
 
 if (( DRY_RUN )); then echo "$SECTION"; echo "$FALLBACKS"; exit 0; fi
 
-tmp="$(mktemp)"; trap 'rm -rf "$tmp" "${__OR_CATALOGUE_CACHE:-}" "${KLOUDLLM_OR_WORK:-}"' EXIT
+tmp="$(mktemp)"; trap 'rm -rf "$tmp" "$tmp.literal" "${__OR_CATALOGUE_CACHE:-}" "${KLOUDLLM_OR_WORK:-}"' EXIT
 KLOUDLLM_SECTION="$SECTION" KLOUDLLM_FALLBACKS="$FALLBACKS" python3 - "$CONFIG_FILE" "$tmp" <<'PY'
-import os, sys, pathlib
+import json, os, re, sys, pathlib
 
 def splice(src, start, end, body, what):
     i, j = src.find(start), src.find(end)
@@ -379,9 +379,126 @@ else:
         if lines[i].strip().startswith(("master_key:", "store_model_in_db:")):
             insert_at = i + 1
     lines.insert(insert_at, "  store_prompts_in_spend_logs: false\n")
+
+# No video generation: LiteLLM serves these pass-through paths without a key.
+# Each list entry (inline or block style) whose path is /orvideo/... is dropped.
+def indent_of(line):
+    return len(line) - len(line.lstrip())
+
+for i, line in enumerate(lines):
+    if line.strip() == "pass_through_endpoints:":
+        k, j, kept = indent_of(line), i + 1, []
+        item = []
+        # list items may sit deeper than the key or at its own indent
+        while j < len(lines) and (not lines[j].strip() or indent_of(lines[j]) > k
+                                  or (indent_of(lines[j]) == k and lines[j].lstrip().startswith("- "))):
+            if lines[j].lstrip().startswith("- "):
+                kept.append(item); item = []
+            item.append(lines[j]); j += 1
+        kept.append(item)
+        body = [l for group in kept
+                if not re.search(r"""path:\s*["']?/orvideo/""", "".join(group))
+                for l in group if not re.match(r"\s*#.*/orvideo/", l)]
+        # the key goes with its last entry; other entries stay
+        head = [] if not any(l.lstrip().startswith("- ") for l in body) else [line]
+        lines[i:j] = head + ([] if not head else body)
+        break
+lines = [l for l in lines if not re.match(r"\s*#.*/orvideo/", l)]
+if any("/orvideo/" in l for l in lines if not l.lstrip().startswith("#")):
+    sys.exit("error: /orvideo/ pass-through entries left in the LiteLLM config; remove them by hand")
+
+# Key ceilings still at the earlier defaults (500 RPM, 1M TPM) take the current ones;
+# an app key carries its team's limits and LiteLLM refuses one above the ceiling
+OLD_CEILINGS = {"rpm_limit": ("500", "5000"), "tpm_limit": ("1000000", "10000000")}
+ub = next((i for i, l in enumerate(lines) if l.strip() == "upperbound_key_generate_params:"), None)
+if ub is not None:
+    for i in range(ub + 1, len(lines)):
+        if lines[i].strip() and indent_of(lines[i]) <= indent_of(lines[ub]):
+            break
+        key, _, value = lines[i].strip().partition(":")
+        if key in OLD_CEILINGS and value.split("#")[0].strip() == OLD_CEILINGS[key][0]:
+            lines[i] = f"{lines[i][:indent_of(lines[i])]}{key}: {OLD_CEILINGS[key][1]}\n"
+
+# Request callbacks an older config predates: the guard first, then thinking
+REQUIRED = ["callbacks.request_guard.guard_instance", "callbacks.local_thinking.thinking_instance"]
+ls_at = next((i for i, l in enumerate(lines) if l.rstrip() == "litellm_settings:"), None)
+if ls_at is None:
+    sys.exit("error: litellm_settings missing from LiteLLM config")
+ls_end = next((i for i in range(ls_at + 1, len(lines))
+               if lines[i].strip() and not lines[i].startswith((" ", "\t", "#"))), len(lines))
+cb = next((i for i in range(ls_at + 1, ls_end) if lines[i].lstrip().startswith("callbacks:")), None)
+if cb is None:
+    lines[ls_at + 1:ls_at + 1] = ["  callbacks:\n"] + [f'    - "{r}"\n' for r in REQUIRED]
+else:
+    inline = lines[cb].split(":", 1)[1].split("#", 1)[0].strip()
+    if inline in ("null", "~", "[]"):
+        inline = "[]"
+    if inline:
+        names = [n.strip().strip("'\"") for n in inline.strip("[]").split(",") if n.strip()]
+        names = [r for r in REQUIRED if r not in names] + names
+        pad = lines[cb][:indent_of(lines[cb])]
+        lines[cb] = f"{pad}callbacks: {json.dumps(names)}\n"
+    else:
+        # the list's own items, deeper than the key or at its indent; a
+        # commented-out name does not count
+        k, end = indent_of(lines[cb]), cb + 1
+        while end < ls_end and (not lines[end].strip() or lines[end].lstrip().startswith("#")
+                                or indent_of(lines[end]) > k
+                                or (indent_of(lines[end]) == k and lines[end].lstrip().startswith("- "))):
+            end += 1
+        items = [i for i in range(cb + 1, end) if lines[i].lstrip().startswith("- ")]
+        def item_name(i):
+            return lines[i].split("#", 1)[0].strip()[2:].strip().strip("'\"")
+        pad = lines[items[0]][:indent_of(lines[items[0]])] if items else "    "
+        at = cb + 1
+        for r in REQUIRED:
+            found = next((i for i in items if item_name(i) == r), None)
+            if found is not None:
+                at = found + 1
+                continue
+            lines.insert(at, f'{pad}- "{r}"\n')
+            items = [i + 1 if i >= at else i for i in items]
+            at += 1; ls_end += 1
+# Literal secrets (not os.environ/ references): the file stays 0600. Every string
+# under a secret-like key, and any bearer or sk- value, must be a reference; a
+# config that does not parse counts as holding one.
+SECRET_KEY = re.compile(r"key|secret|password|passwd|token|authorization|credential|webhook|"
+                        r"database_url|dsn", re.I)
+
+def literals(node, path=""):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            here = f"{path}.{k}" if path else str(k)
+            if isinstance(v, str) and v.strip() and "os.environ/" not in v and (
+                    SECRET_KEY.search(str(k)) or re.match(r"\s*(bearer\s|sk-)", v, re.I)):
+                yield here
+            else:
+                yield from literals(v, here)
+    elif isinstance(node, list):
+        for n, v in enumerate(node):
+            if isinstance(v, str) and v.strip() and "os.environ/" not in v \
+                    and re.match(r"\s*(bearer\s|sk-)", v, re.I):
+                yield f"{path}[{n}]"
+            else:
+                yield from literals(v, f"{path}[{n}]")
+
+try:
+    import yaml
+    literal = list(literals(yaml.safe_load("".join(lines))))
+except Exception as e:  # no PyYAML, or a config that does not parse
+    literal = [f"unchecked: {type(e).__name__}"]
 src = "".join(lines)
 pathlib.Path(sys.argv[2]).write_text(src)
+if literal:
+    pathlib.Path(sys.argv[2] + ".literal").write_text(",".join(map(str, literal)))
 PY
+# secrets are os.environ/ references: the portal (non-root) reads the file
+if [[ -e "$tmp.literal" ]]; then
+  warn "$CONFIG_FILE: literal secret at $(cat "$tmp.literal") — kept 0600, so the portal cannot read it; put the value in .env and write os.environ/<NAME>"
+  rm -f "$tmp.literal"; chmod 600 "$tmp"
+else
+  chmod 644 "$tmp"
+fi
 mv "$tmp" "$CONFIG_FILE"; trap - EXIT
 
 n=$(echo "$SECTION" | grep -c '^  - model_name:' || true)

@@ -22,66 +22,14 @@ general_settings:
   store_model_in_db: false
   # Request and response bodies never enter the spend log
   store_prompts_in_spend_logs: false
-  # OpenRouter Video API passthrough: /orvideo/submit/<model>/<res>/<a|na>/<s>
-  # billed at $/s × duration; /orvideo/job (poll, download) unbilled
-  pass_through_endpoints:
-    - { path: "/orvideo/submit/veo-lite/720p/a/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.2 }
-    - { path: "/orvideo/submit/veo-lite/720p/a/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.3 }
-    - { path: "/orvideo/submit/veo-lite/720p/a/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.4 }
-    - { path: "/orvideo/submit/veo-lite/720p/na/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.12 }
-    - { path: "/orvideo/submit/veo-lite/720p/na/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.18 }
-    - { path: "/orvideo/submit/veo-lite/720p/na/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.24 }
-    - { path: "/orvideo/submit/veo-lite/1080p/a/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.32 }
-    - { path: "/orvideo/submit/veo-lite/1080p/a/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.48 }
-    - { path: "/orvideo/submit/veo-lite/1080p/a/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.64 }
-    - { path: "/orvideo/submit/veo-lite/1080p/na/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.2 }
-    - { path: "/orvideo/submit/veo-lite/1080p/na/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.3 }
-    - { path: "/orvideo/submit/veo-lite/1080p/na/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.4 }
-    - { path: "/orvideo/submit/veo-fast/720p/a/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.4 }
-    - { path: "/orvideo/submit/veo-fast/720p/a/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.6 }
-    - { path: "/orvideo/submit/veo-fast/720p/a/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.8 }
-    - { path: "/orvideo/submit/veo-fast/720p/na/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.32 }
-    - { path: "/orvideo/submit/veo-fast/720p/na/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.48 }
-    - { path: "/orvideo/submit/veo-fast/720p/na/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.64 }
-    - { path: "/orvideo/submit/veo-fast/1080p/a/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.48 }
-    - { path: "/orvideo/submit/veo-fast/1080p/a/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.72 }
-    - { path: "/orvideo/submit/veo-fast/1080p/a/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.96 }
-    - { path: "/orvideo/submit/veo-fast/1080p/na/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.4 }
-    - { path: "/orvideo/submit/veo-fast/1080p/na/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.6 }
-    - { path: "/orvideo/submit/veo-fast/1080p/na/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.8 }
-    - { path: "/orvideo/submit/veo-fast/4k/a/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 1.2 }
-    - { path: "/orvideo/submit/veo-fast/4k/a/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 1.8 }
-    - { path: "/orvideo/submit/veo-fast/4k/a/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 2.4 }
-    - { path: "/orvideo/submit/veo-fast/4k/na/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 1.0 }
-    - { path: "/orvideo/submit/veo-fast/4k/na/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 1.5 }
-    - { path: "/orvideo/submit/veo-fast/4k/na/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 2.0 }
-    - { path: "/orvideo/submit/veo/1080p/a/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 1.6 }
-    - { path: "/orvideo/submit/veo/1080p/a/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 2.4 }
-    - { path: "/orvideo/submit/veo/1080p/a/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 3.2 }
-    - { path: "/orvideo/submit/veo/1080p/na/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 0.8 }
-    - { path: "/orvideo/submit/veo/1080p/na/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 1.2 }
-    - { path: "/orvideo/submit/veo/1080p/na/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 1.6 }
-    - { path: "/orvideo/submit/veo/4k/a/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 2.4 }
-    - { path: "/orvideo/submit/veo/4k/a/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 3.6 }
-    - { path: "/orvideo/submit/veo/4k/a/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 4.8 }
-    - { path: "/orvideo/submit/veo/4k/na/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 1.6 }
-    - { path: "/orvideo/submit/veo/4k/na/6", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 2.4 }
-    - { path: "/orvideo/submit/veo/4k/na/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 3.2 }
-    - { path: "/orvideo/submit/sora-2/720p/a/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 1.2 }
-    - { path: "/orvideo/submit/sora-2/720p/a/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 2.4 }
-    - { path: "/orvideo/submit/sora-2/720p/a/12", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 3.6 }
-    - { path: "/orvideo/submit/sora-2/720p/a/16", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 4.8 }
-    - { path: "/orvideo/submit/sora-2/720p/a/20", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 6.0 }
-    - { path: "/orvideo/submit/sora-2/1080p/a/4", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 2.0 }
-    - { path: "/orvideo/submit/sora-2/1080p/a/8", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 4.0 }
-    - { path: "/orvideo/submit/sora-2/1080p/a/12", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 6.0 }
-    - { path: "/orvideo/submit/sora-2/1080p/a/16", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 8.0 }
-    - { path: "/orvideo/submit/sora-2/1080p/a/20", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, forward_headers: false, cost_per_request: 10.0 }
-    - { path: "/orvideo/job", target: "https://openrouter.ai/api/v1/videos", headers: { Authorization: "Bearer os.environ/OPENROUTER_API_KEY" }, include_subpath: true, forward_headers: false }
 
 litellm_settings:
   # CustomLogger modules mounted at /app/callbacks/
   callbacks:
+    # 400 for body fields that reroute a request (user_config, fallbacks, ...)
+    - "callbacks.request_guard.guard_instance"
+    # Anthropic thinking / reasoning_effort → enable_thinking on local Qwen
+    - "callbacks.local_thinking.thinking_instance"
     # In-flight cap per local chat model; a full one answers 429 local_saturated
     - "callbacks.concurrency_gate.gate_instance"
     # OpenRouter's answering provider kept in streamed chunks
@@ -94,11 +42,13 @@ litellm_settings:
   # Default per-user budget when the UI sets none; all of a user's keys share it
   max_internal_user_budget: 25
   internal_user_budget_duration: "1mo"
-  # Ceilings for key creation
+  # Ceilings for key creation; a key without its own limits gets these.
+  # An app key carries its team's limits, so an app --rpm/--tpm above them
+  # needs these raised
   upperbound_key_generate_params:
     max_budget: 9999
-    tpm_limit: 1000000
-    rpm_limit: 500
+    tpm_limit: 10000000
+    rpm_limit: 5000
 
 anthropic_proxy:
   enabled: true

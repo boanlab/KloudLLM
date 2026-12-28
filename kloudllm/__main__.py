@@ -104,7 +104,8 @@ def print_fit(f: fit.NodeFit) -> None:
         print(f"  ✗ {p}")
     for n in f.notes:
         print(f"  · {n}")
-    print(f"  → {'fits' if f.ok else 'DOES NOT FIT'}")
+    verdict = "fits" if f.ok else "UNREACHABLE" if f.unreachable else "DOES NOT FIT"
+    print(f"  → {verdict}")
     print()
 
 
@@ -114,12 +115,15 @@ def cmd_check(args) -> int:
     if not selected:
         print("no node to check (every node is on hold)")
         return 0
-    fits = [fit.check_node(n, offline=args.offline) for n in selected]
+    fits = _check_all(selected, offline=args.offline)
     for f in fits:
         print_fit(f)
     if not args.live:
         return 0 if all(f.ok for f in fits) else 1
 
+    if not _env("NODE_API_KEY"):
+        print("error: NODE_API_KEY is empty — ./scripts/gen-env.sh --fill", file=sys.stderr)
+        return 2
     target_of = {}
     if args.on:
         if len(selected) != 1:
@@ -150,6 +154,16 @@ def cmd_check(args) -> int:
     return rc
 
 
+def _check_all(selected, *, offline: bool) -> list:
+    """Each node's check; a progress line per probed node on stderr."""
+    out = []
+    for n in selected:
+        if not offline:
+            print(f"· probing {n.id} ({n.host}) over SSH ...", file=sys.stderr, flush=True)
+        out.append(fit.check_node(n, offline=offline))
+    return out
+
+
 def cmd_render(args) -> int:
     cluster = _load()
     node = cluster.node(args.node)
@@ -169,24 +183,36 @@ def cmd_apply(args) -> int:
     if not api_key:
         print("error: NODE_API_KEY is empty — ./scripts/gen-env.sh --fill", file=sys.stderr)
         return 2
-    fits = [fit.check_node(n, offline=False) for n in selected]
+    fits = _check_all(selected, offline=False)
     for f in fits:
         print_fit(f)
+    # a node with no SSH connection is skipped; it does not hold back the others.
+    # One that answers but fails its probe (docker, GPU memory) stays and blocks.
+    unreachable = [f for f in fits if f.unreachable]
+    fits = [f for f in fits if not f.unreachable]
+    for f in unreachable:
+        print(f"■ {f.node.id}: no answer over SSH — skipped")
     bad = [f.node.id for f in fits if not f.ok]
     if bad and not args.force:
         print(f"not applied: {', '.join(bad)} do(es) not fit (--force applies anyway)")
+        return 1
+    # a node never read (capacity None) is not applied even with --force: its rows
+    # are unknown, and an empty compose file would take its servers down
+    unprobed = [f for f in fits if f.capacity is None]
+    fits = [f for f in fits if f.capacity is not None]
+    for f in unprobed:
+        print(f"■ {f.node.id}: could not be read — skipped")
+    if not fits:
+        print("not applied: no node answered")
         return 1
     if not args.yes:
         answer = input(f"apply to {', '.join(f.node.id for f in fits)}? [y/N] ").strip().lower()
         if answer not in ("y", "yes"):
             print("cancelled")
             return 1
-    rc = 0
+    # 3: applied, but some node failed or was skipped
+    rc = 3 if unreachable or unprobed else 0
     for f in fits:
-        if f.capacity is None:
-            print(f"■ {f.node.id}: skipped (no answer)")
-            rc = 1
-            continue
         others = remote.other_vllm_containers(f)
         if others:
             print(f"  · {f.node.id}: other vLLM containers run ({', '.join(others)}); "
@@ -197,7 +223,7 @@ def cmd_apply(args) -> int:
             print(f"  ✓ {f.node.id}: {len(f.rows)} instance(s) healthy")
         else:
             print(f"  ✗ {f.node.id}: {result.error}")
-            rc = 1
+            rc = 3
     write_endpoints(cluster)
     return rc
 

@@ -16,3 +16,12 @@ updates:
       interval: monthly
     commit-message:
       prefix: deps
+
+  - package-ecosystem: pip
+    directories:
+      - /services/metrics-shim
+      - /portal
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: deps

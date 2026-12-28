@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 from kloudllm import compose
-from kloudllm.fit import NodeFit, Row
+from kloudllm.fit import NodeFit, Row, probed_capacity
 from kloudllm.nodes import CHECK_PROJECT, CONTAINER_PREFIX, NODE_PROJECT, Node
 
 COMPOSE_FILE = "compose.node.yml"
@@ -41,7 +41,7 @@ def ssh(host: str, command: str, *, stdin: Optional[str] = None,
     """(exit status, stdout and stderr) of a command on ``host``; never raises."""
     try:
         r = subprocess.run(
-            ["ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10",
+            ["ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
              "-o", "LogLevel=ERROR", host, command],
             input=stdin, capture_output=True, text=True, timeout=timeout,
         )
@@ -56,11 +56,11 @@ def _in_dir(node: Node, command: str) -> str:
     return f"mkdir -p {shlex.quote(node.remote_dir)} && cd {shlex.quote(node.remote_dir)} && {command}"
 
 
-def _set_env_key(key: str, value: str) -> str:
-    """Shell that sets KEY=value in ./.env (created 0600 when absent)."""
-    line = shlex.quote(f"{key}={value}")
-    return (f"touch .env && chmod 600 .env && "
-            f"{{ grep -v '^{key}=' .env > .env.tmp || true; }} && echo {line} >> .env.tmp && mv .env.tmp .env")
+def _set_env_key(key: str) -> str:
+    """Shell that sets KEY=<stdin> in ./.env, kept 0600; the value never enters argv."""
+    return (f"umask 077 && touch .env && chmod 600 .env && "
+            f"{{ grep -v '^{key}=' .env > .env.tmp || true; }} && "
+            f"{{ printf '{key}='; cat; echo; }} >> .env.tmp && mv .env.tmp .env")
 
 
 def _http(url: str, *, body: Optional[bytes] = None, headers: Optional[dict] = None,
@@ -113,18 +113,26 @@ def other_vllm_containers(fit: NodeFit) -> list[str]:
 def apply(fit: NodeFit, *, api_key: str, wait: int, log: Log) -> ApplyResult:
     """Write the node's compose file and bring its instances to it."""
     node = fit.node
+    if fit.capacity is None:
+        return ApplyResult(node, False, error="the node was not read; nothing applied")
     text = compose.render(fit)
     rc, out = ssh(node.host, _in_dir(node, f"cat > {COMPOSE_FILE}"), stdin=text)
     if rc != 0:
         return ApplyResult(node, False, error=f"writing {COMPOSE_FILE}: {out}")
-    rc, out = ssh(node.host, _in_dir(node, _set_env_key("NODE_API_KEY", api_key)))
+    rc, out = ssh(node.host, _in_dir(node, _set_env_key("NODE_API_KEY")), stdin=api_key)
     if rc != 0:
         return ApplyResult(node, False, error=f"writing NODE_API_KEY to .env: {out}")
-    up = f"docker compose -p {NODE_PROJECT} -f {COMPOSE_FILE} up -d --remove-orphans"
+    # no instances left: `up` refuses an empty file, `down` removes the old ones.
+    # --pull missing: an image changed in the node's .env is fetched; the locally
+    # built kloudllm-vllm:local is never pulled while present
+    up = (f"docker compose -p {NODE_PROJECT} -f {COMPOSE_FILE} "
+          + ("up -d --remove-orphans --pull missing" if fit.rows else "down --remove-orphans"))
     log(f"  {node.id}: {up}")
     rc, out = ssh(node.host, _in_dir(node, up), timeout=900)
     if rc != 0:
-        return ApplyResult(node, False, error=f"compose up: {out[-2000:]}")
+        hint = (" — images missing: ./scripts/setup.sh nodes install --node " + node.id
+                if any(s in out for s in ("No such image", "pull access denied")) else "")
+        return ApplyResult(node, False, error=f"compose up: {out[-2000:]}{hint}")
     if not fit.rows:
         return ApplyResult(node, True)
     longest = max(r.instance.model.start_period for r in fit.rows)
@@ -236,11 +244,21 @@ def live_check(fit: NodeFit, target: Node, *, api_key: str, timeout: int, reques
                keep: bool, log: Log) -> LiveResult:
     """Start ``fit``'s instances on ``target`` under the check project, measure, remove."""
     result = LiveResult(node=fit.node, target=target)
-    # Same instances, rendered for the target host
+    # Same instances, rendered for the target host with the target's card-class args
+    gpu_class = fit.capacity.gpu_class if fit.capacity else fit.node.gpu_class
+    if target.id != fit.node.id:
+        gpu_class = target.gpu_class
+        if not gpu_class:
+            probed, error = probed_capacity(target)
+            if probed is None:
+                result.error = f"card class of {target.id} unknown ({error}); set gpu: in nodes.yaml"
+                return result
+            gpu_class = probed.gpu_class
     staged = NodeFit(node=replace(fit.node, host=target.host, address=target.address,
                                   remote_dir=target.remote_dir, models_root=target.models_root,
-                                  gpu_class=target.gpu_class or fit.node.gpu_class),
-                     capacity=fit.capacity, rows=fit.rows)
+                                  gpu_class=gpu_class),
+                     capacity=replace(fit.capacity, gpu_class=gpu_class) if fit.capacity else None,
+                     rows=fit.rows)
     rc, out = ssh(target.host, "docker ps --format '{{.Names}}'")
     if rc != 0:
         result.error = f"docker ps failed: {out}"
@@ -256,8 +274,9 @@ def live_check(fit: NodeFit, target: Node, *, api_key: str, timeout: int, reques
     text = compose.render(staged, project=CHECK_PROJECT, prefix=CHECK_PREFIX,
                           port_offset=CHECK_PORT_OFFSET)
     down = f"docker compose -p {CHECK_PROJECT} -f {CHECK_FILE} down --remove-orphans"
-    rc, out = ssh(target.host, _in_dir(target, f"cat > {CHECK_FILE} && " + _set_env_key("NODE_API_KEY", api_key)),
-                  stdin=text)
+    rc, out = ssh(target.host, _in_dir(target, f"cat > {CHECK_FILE}"), stdin=text)
+    if rc == 0:
+        rc, out = ssh(target.host, _in_dir(target, _set_env_key("NODE_API_KEY")), stdin=api_key)
     if rc != 0:
         result.error = f"writing {CHECK_FILE}: {out}"
         return result

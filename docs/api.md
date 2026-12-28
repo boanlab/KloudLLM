@@ -12,9 +12,23 @@ How a client calls KloudLLM. Everything goes through the gateway
 | `/health` | the gateway itself | none |
 
 - A LiteLLM key is sent as `Authorization: Bearer sk-...`.
-- `/litellm/*` is LiteLLM's root: the admin API (`/key/*`, `/team/*`,
-  `/user/*`, `/model/info`, `/health/*`), the admin UI (`/ui/`), and the same
-  `/v1/*`.
+- `/litellm/*` is LiteLLM (served there with `SERVER_ROOT_PATH`): the admin
+  API (`/key/*`, `/team/*`, `/user/*`, `/model/info`), the admin UI (`/ui/`),
+  and the same `/v1/*`.
+- The gateway answers 403 for LiteLLM's `/health` (which calls every
+  deployment), `/health/*` other than `liveliness` and `readiness`, `/debug/*`
+  and `/memory-usage*`, and so does the admin UI's health page. Run them
+  inside the container:
+
+  ```bash
+  docker exec -i kloudllm-litellm python3 - <<'EOF'
+  import os, urllib.request as u
+  key = os.environ["LITELLM_MASTER_KEY"]
+  req = u.Request("http://localhost:8000/health",
+                  headers={"Authorization": "Bearer " + key})
+  print(u.urlopen(req, timeout=300).read().decode())
+  EOF
+  ```
 - `/` redirects to `/portal/`.
 
 Anything else answers `404 {"error":"unknown path"}`. Responses stream
@@ -166,8 +180,24 @@ readable the request goes through. Embedding, rerank, transcription, speech
 and image models are not gated. Settings: `CONCURRENCY_GATE_*` in
 [env-reference](env-reference.md#5-litellm).
 
+On `/v1/messages` (Anthropic format) LiteLLM drops the gate's headers: the
+answer is the same 429 with `error.type` `local_saturated`, without
+`Retry-After` or `X-KloudLLM-Error`.
+
 A node that is down or erroring is LiteLLM's own retry and cooldown
 (`num_retries: 2`); `router_settings.fallbacks` is empty.
+
+## Refused fields: 400 `field_not_allowed`
+
+Body fields that would reroute a request (`user_config`, `fallbacks` and the
+other `*_fallbacks`, `mock_*`, `api_base`, `base_url`, `api_key`,
+`custom_llm_provider`, `model_list`, any `*_cost_per_*` price; OpenRouter's
+`models`, `route`, `provider`, `transforms`; `extra_body`) are refused
+on every route before routing (`callbacks/request_guard.py`): 400, with
+`error.type` `field_not_allowed`, `error.param` the field, and the header
+`X-KloudLLM-Error: field_not_allowed` (not on `/v1/messages`, where LiteLLM
+drops it; `error.type` is there). LiteLLM refuses some of them itself first,
+with its own 400.
 
 ## Keys
 
@@ -184,7 +214,13 @@ application gets a team and a key bound to it:
 
 - **Team**: `app-<name>`; no `--models` means every model, now and later.
 - **Key**: `app-<name>-key`; the team's budget and limits apply to everything
-  the application sends.
+  the application sends, and the key carries the team's `--rpm`/`--tpm`. A key
+  without its own limits gets the ceiling in `upperbound_key_generate_params`
+  (5000 RPM, 10M TPM). A team limit above it is capped on the key with a
+  warning; raise the ceiling for more. A config still at the earlier defaults
+  (500 RPM, 1M TPM) is moved to these on regeneration. User and service keys
+  (`manage.sh key issue`) get 500 RPM and 1M TPM unless given `--rpm`/`--tpm`;
+  a key made in the LiteLLM UI without limits gets the ceiling.
 - **`--admin`**: the key's owner is user `app-<name>` with role
   `proxy_admin`.
 - **Ledger**: the plaintext key is printed once and kept in
@@ -200,8 +236,10 @@ LiteLLM's narrower role for this, team admin, needs an Enterprise license.
 Spend is recorded per key and team: local models at 0, OpenRouter models at
 their price. Prompt and response bodies are not stored
 (`store_prompts_in_spend_logs: false`, enforced on every config generation).
-Teams with a model list (`team create --models`) are refreshed against the
-current catalogue by `manage.sh team sync`.
+A team with a model list (`--models`) keeps it as given; new models are not
+added. `manage.sh team models --id <id> --models a,b` replaces the list
+(`--models all` lifts it), and `manage.sh team sync` drops models that left
+the catalogue.
 
 ## Metrics
 
@@ -223,8 +261,11 @@ value is substituted into a CEL expression.
 {"targets": [{"name": "…", "kind": "vllm | gpu", "node": "…", "url": "…"}]}
 ```
 
-`kind` is `vllm` or `gpu`; `node` is the exporter's hostname, else the host;
-`url` is the server the target reads. `/metrics/<name>` answers 502 when the
+`kind` is `vllm` or `gpu`; `node` is the exporter's hostname, else a short
+label (`node-<last octet>`, with `-a`, `-b` where two nodes would share one)
+for display; `url` is the server the target reads,
+which the portal matches against LiteLLM's deployments. Target names and `url`
+carry node addresses: `METRICS_KEY` is an operator credential. `/metrics/<name>` answers 502 when the
 target does not answer, 404 for a name not in the list.
 
 metrics-shim builds its targets from `.env`; the request never chooses an
@@ -244,15 +285,3 @@ gpu-exporter reports nvidia-smi utilisation, memory, temperature and power plus
 the node's memory and CPU (on GB10 the node memory is the model memory).
 `node.sh install` starts it on each node (`node.sh exporter up|down` by hand).
 After the endpoint settings change, `docker compose up -d metrics-shim`.
-
-## Video
-
-OpenRouter video generation passes through LiteLLM's
-`pass_through_endpoints` (`services/litellm/config.yaml.example`):
-
-```
-POST /litellm/orvideo/submit/<model>/<resolution>/<a|na>/<seconds>
-```
-
-submits a job, priced per request; `/litellm/orvideo/job/...` polls and
-downloads it, unbilled.

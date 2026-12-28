@@ -130,7 +130,7 @@ first, then `.env`.
   remove from what is allowed: a `provider/` prefix, a `provider/model` id, or
   a glob. Free models keep their `:free` suffix, and `provider/model` also
   matches `provider/model:free`. The generator logs one line naming everything
-  left out, and `manage.sh team sync` follows the same filters.
+  left out; `manage.sh team sync` then drops them from team model lists.
 - **`OR_OPEN_WEIGHT_POLICY`** (default `off`): `strict` means an open-weight
   model (see `OR_OPEN_WEIGHT`) runs only on OpenRouter endpoints that disclose
   their quantization and are ZDR; a model with none is left out. See
@@ -197,7 +197,7 @@ the node has none. What the node serves, and with which limits, is
 | `HF_TOKEN` | (empty) | Gated repositories for `node.sh download` |
 | `VLLM_MODELS_ROOT` | `/var/lib/vllm/models` | Where weights go |
 | `VLLM_IMAGE` | `kloudllm-vllm:local` | The vLLM image the instances run |
-| `VLLM_BASE_IMAGE` | (empty) | Upstream image, recorded by `install` |
+| `VLLM_BASE_IMAGE` | `vllm/vllm-openai:v0.36.0` | Upstream image |
 | `VLLM_BASE_DIGEST` | (empty) | Its resolved digest, recorded by `install` |
 | `VLLM_OMNI_IMAGE` | `vllm/vllm-omni:v0.30.0` | Image and speech models |
 | `NODE_API_KEY` | (empty) | Written by the orchestrator's `apply` |

@@ -9,7 +9,7 @@ vllm-omni models (image, speech) have no KV: weights plus activation.
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Optional, Sequence
 
 from kloudllm.catalog import MAX_GPU_UTIL, MIN_GPU_UTIL, ModelSpec
 from kloudllm.kv_model import ADMISSION_MARGIN, kv_bytes_per_token, sliding_bytes_per_sequence
@@ -26,14 +26,29 @@ POOLING_ACTIVATION_BYTES = 2 * GB
 ACTIVATION_MAX_FRACTION: float = 0.12
 
 
-def kv_bytes(spec: ModelSpec, max_len: int, sessions: int) -> int:
+def kv_dtype(spec: ModelSpec, args: Optional[Sequence[str]] = None) -> Dtype:
+    """KV dtype from ``--kv-cache-dtype`` in the launch args (``spec.args`` when not given),
+    the last one winning as in vLLM; vLLM's default (model dtype) is BF16."""
+    args = list(spec.args if args is None else args)
+    dtype = Dtype.BF16
+    for i, a in enumerate(args):
+        value = a.partition("=")[2] if a.startswith("--kv-cache-dtype=") else (
+            args[i + 1] if a == "--kv-cache-dtype" and i + 1 < len(args) else None)
+        if value is not None:
+            dtype = Dtype.FP8 if value.startswith("fp8") else Dtype.BF16
+    return dtype
+
+
+def kv_bytes(spec: ModelSpec, max_len: int, sessions: int,
+             args: Optional[Sequence[str]] = None) -> int:
     """KV bytes for ``max_len`` across ``sessions``; zero for pooling and omni runners."""
     if spec.is_pooling or spec.is_omni:
         return 0
     if spec.metadata is None:
         raise ValueError(f"{spec.id}: no metadata — bind() must run first")
-    per_token = kv_bytes_per_token(spec.metadata, Dtype.FP8)
-    per_seq = sliding_bytes_per_sequence(spec.metadata, Dtype.FP8)
+    dtype = kv_dtype(spec, args)
+    per_token = kv_bytes_per_token(spec.metadata, dtype)
+    per_seq = sliding_bytes_per_sequence(spec.metadata, dtype)
     return int((per_token * max_len + per_seq) * max(1, sessions) * ADMISSION_MARGIN)
 
 
@@ -57,13 +72,13 @@ def kv_shards(spec: ModelSpec, tp: int) -> int:
 
 
 def per_card_need(spec: ModelSpec, *, max_len: int, sessions: int, tp: int,
-                  card_bytes: Optional[int] = None) -> int:
-    """Bytes one card holds for this server."""
+                  card_bytes: Optional[int] = None, args: Optional[Sequence[str]] = None) -> int:
+    """Bytes one card holds for this server (``args``: its launch args, for the KV dtype)."""
     tp = max(1, tp)
     return (
         spec.weight_bytes // tp
         + activation_bytes(spec, card_bytes)
-        + kv_bytes(spec, max_len, sessions) // kv_shards(spec, tp)
+        + kv_bytes(spec, max_len, sessions, args) // kv_shards(spec, tp)
     )
 
 

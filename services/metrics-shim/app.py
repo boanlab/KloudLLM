@@ -42,13 +42,41 @@ async def _get(client: httpx.AsyncClient, url: str) -> httpx.Response | None:
         return None
 
 
+def node_label(address: str) -> str:
+    """``node-<last octet>`` for an IPv4 address (also ``::ffff:``-mapped),
+    ``node-<last group>`` for IPv6, else the first hostname label.
+
+    A display label for the portal's node list, which needs no key, so it
+    carries no full address. /metrics/* is for the METRICS_KEY holder: target
+    names and ``url`` there do carry addresses."""
+    address = address.strip("[]")
+    if address.lower().startswith("::ffff:") and "." in address:
+        address = address[7:]
+    parts = address.split(".")
+    if len(parts) == 4 and all(p.isdigit() for p in parts):
+        return f"node-{parts[-1]}"
+    if ":" in address:
+        return f"node-{address.rsplit(':', 1)[-1] or '0'}"
+    return parts[0]
+
+
+def unique_label(address: str, addresses) -> str:
+    """``node_label``; nodes that would share one get -a, -b, ... in address order."""
+    label = node_label(address)
+    same = sorted({a for a in addresses if node_label(a) == label} | {address})
+    if len(same) == 1:
+        return label
+    n = same.index(address)
+    return f"{label}-{chr(ord('a') + n) if n < 26 else n}"
+
+
 async def _hostname(client: httpx.AsyncClient, address: str) -> str:
-    """gpu-exporter's hostname for one node, else the address."""
+    """gpu-exporter's hostname for one node, else a short label without the address."""
     cached = _hostnames.get(address)
     if cached and time.monotonic() - cached[0] < HOSTNAME_TTL_SEC:
         return cached[1]
     gpu = next((t for t in TARGETS.values() if t.kind == "gpu" and t.address == address), None)
-    name = address
+    name = unique_label(address, (t.address for t in TARGETS.values()))
     if gpu and (response := await _get(client, f"{gpu.url}/metrics")) and response.status_code == 200:
         if match := _NODE_INFO.search(response.text):
             name = match.group(1)

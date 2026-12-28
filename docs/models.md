@@ -86,7 +86,9 @@ The field reference is at the bottom of `kloudllm/models.yaml`:
 `qwen3.8-27b` is dense with hybrid attention (16 of 64 layers hold KV, 32 KiB
 per token in fp8) and runs MTP speculative decoding from the checkpoint's own
 draft head. Thinking is off by default (`--default-chat-template-kwargs` set to
-`'{"enable_thinking": false}'`), parsers `qwen3_xml` (tools) and `qwen3`
+`'{"enable_thinking": false}'`); a request's `thinking` (Anthropic),
+`reasoning_effort` or `reasoning.effort` switches it, mapped by the
+`local_thinking` callback to `chat_template_kwargs`. Parsers `qwen3_xml` (tools) and `qwen3`
 (reasoning); `--max-num-seqs 128` bounds CUDA-graph capture for the hybrid
 conv-state cache. Its deployment carries a default `presence_penalty` of 1.0:
 without it the 27B repeats list items until the token limit, and vLLM's
@@ -96,7 +98,7 @@ not given one.
 `qwen3.8-flash` is Qwen3.8-Flash-Next (512 experts, 10 active; 12 of 48 layers
 hold KV) from `nvidia/Qwen3.8-Flash-Next-NVFP4`: an NVFP4 body with a 48 GiB
 FP8 PLE n-gram table. On GB10 the table is read in place from the checkpoint
-files (`args_by_class.gb10`: `--engram-config '{"checkpoint_mapped": true}'`),
+files (`args_by_class.gb10`: `--engram-config '{"disk_offload": true}'`),
 which needs unified memory; on a discrete card (`default`: `{}`) it sits in
 pinned host RAM, so the host needs 64 GiB of system memory. It declares a
 6 GiB `activation` so that one RTX PRO 6000 seats it, and a default
@@ -167,7 +169,8 @@ card count are errors.
 `./scripts/setup.sh nodes apply` (`python3 -m kloudllm apply`):
 
 1. Runs the calculated dry-run on every node; a node that does not fit stops
-   the apply unless `--force` ([GPU memory](gpu-memory.md)).
+   the apply unless `--force` ([GPU memory](gpu-memory.md)). A node with no
+   answer over SSH is skipped; the others go ahead.
 2. Asks for confirmation (`-y`, or `YES=1` through `setup.sh`).
 3. Per node: writes `compose.node.yml` into `remote_dir`, sets
    `NODE_API_KEY` in the node's `.env`, runs the command below and waits for
@@ -175,12 +178,17 @@ card count are errors.
 
    ```bash
    docker compose -p kloudllm-node -f compose.node.yml \
-     up -d --remove-orphans
+     up -d --remove-orphans --pull missing
    ```
+
+   A node left with no instances gets `down --remove-orphans` instead.
 
 4. Writes `NODE_ENDPOINTS`, `NODE_IMAGE_ENDPOINTS` and `NODE_HOSTS` into `.env`.
 5. Through `setup.sh`: waits for the servers, regenerates the LiteLLM config and
    restarts LiteLLM when it changed.
+
+Exit code 3: applied, but a node failed or was skipped; LiteLLM is still
+refreshed ([troubleshooting](troubleshooting.md)).
 
 `--remove-orphans` stops instances removed from `nodes.yaml`. Each instance is
 one container, `kloudllm-<name>`, with its cards in the GPU reservation's
@@ -278,8 +286,7 @@ chat-shaped: `chat/completions` with `modalities`, registered with
 `mode: image_generation` or `audio_speech`. Call them on
 `/v1/chat/completions`: LiteLLM (v1.83.7) turns an `/v1/images/generations`
 request for an `openrouter/` model into a chat call without `modalities`, and
-the answer carries no image. Video is a LiteLLM
-`pass_through_endpoints` entry, priced per request.
+the answer carries no image. Video generation is not offered.
 
 ### Pricing
 
@@ -334,7 +341,8 @@ OR_MODEL_EXCLUDE=tencent/*,liquid/*,recursive/*,thinkingmachines/*
 
 Deleting a free model from `config.yaml` by hand does not last: the next run
 brings it back. Exclude it here instead. The generator logs one line listing
-every model left out, and `manage.sh team sync` follows the same filters.
+every model left out; `manage.sh team sync` then drops them from team model
+lists.
 
 ### Run policy
 

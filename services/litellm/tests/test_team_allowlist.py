@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parents[3]
 BASH = shutil.which("bash") or "bash"
 
 
-def _run_manage(tmp_path: Path, *args: str) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
+def _run_manage(tmp_path: Path, *args: str, fail: str = "",
+                ledger: dict[str, object] | None = None, config: str | None = None,
+                env_extra: str = "") -> tuple[subprocess.CompletedProcess[str], list[dict]]:
     version = subprocess.run(
         [BASH, "-c", 'printf "%s" "${BASH_VERSINFO[0]}"'],
         text=True, capture_output=True, check=False,
@@ -23,8 +25,10 @@ def _run_manage(tmp_path: Path, *args: str) -> tuple[subprocess.CompletedProcess
         pytest.skip("manage.sh targets Linux and requires Bash 4+")
 
     env_file = tmp_path / ".env"
+    # env_extra first: the first assignment of a key wins
     env_file.write_text(
-        "LITELLM_MASTER_KEY=test-master-key\n"
+        env_extra
+        + "LITELLM_MASTER_KEY=test-master-key\n"
         "NODE_ENDPOINTS=qwen3.8-27b=http://qwen.test:8000,bge-m3=http://bge.test:8003\n"
         "OPENROUTER_API_KEY=\n"
     )
@@ -34,16 +38,24 @@ def _run_manage(tmp_path: Path, *args: str) -> tuple[subprocess.CompletedProcess
     curl = bin_dir / "curl"
     curl.write_text(textwrap.dedent("""\
         #!/bin/sh
-        url=""; payload=""; previous=""
+        url=""; payload=""; previous=""; status=200
         for arg in "$@"; do
-          if [ "$previous" = "-d" ]; then payload="$arg"; fi
+          if [ "$previous" = "--data-binary" ] && [ "$arg" = "@-" ]; then payload="$(cat)"; fi
+          # a header file (the master key) must still be open when curl runs
+          if [ "$previous" = "-H" ]; then
+            case "$arg" in @-) ;; @*) [ -r "${arg#@}" ] || { echo "header file gone" >&2; exit 26; } ;; esac
+          fi
           case "$arg" in http://*|https://*) url="$arg" ;; esac
           previous="$arg"
         done
         case "$url" in
           */team/list)
-            printf '%s\\n' '[{"team_id":"restricted","team_alias":"restricted","models":["openai/gpt"]},{"team_id":"app","team_alias":"app-other","models":[]}]' ;;
-          */team/new|*/team/update|*/key/generate|*/user/new)
+            printf '%s\\n' '[{"team_id":"restricted","team_alias":"restricted","models":["local/bge-m3","local/qwen3.8-flash","local/gone","openai/x","openai/gpt-oss-20b","meta-llama/x:free","openrouter/*","all-proxy-models"]},{"team_id":"current","team_alias":"current","models":["local/bge-m3"]},{"team_id":"noalias","team_alias":null,"models":["local/bge-m3","local/gone"]},{"team_id":"app","team_alias":"app-other","models":[]}]' ;;
+          */team/info*)
+            printf '%s\\n' '{"team_info":{"rpm_limit":9000,"tpm_limit":100}}' ;;
+          */key/list*)
+            printf '%s\\n' '{"keys":[{"key_alias":"app-kloudchat-key","token":"hash-old"}]}' ;;
+          */team/new|*/team/update|*/key/generate|*/key/update|*/key/delete|*/user/new)
             printf '{"path":"%s","body":%s}\\n' "${url##*/}" "$(printf '%s' "$payload" | tr -d '\\n')" >> "$KLOUDLLM_TEST_CAPTURE"
             case "$url" in
               */team/new) printf '%s\\n' '{"team_id":"t-1"}' ;;
@@ -52,7 +64,8 @@ def _run_manage(tmp_path: Path, *args: str) -> tuple[subprocess.CompletedProcess
             esac ;;
           *) printf '%s\\n' '{}' ;;
         esac
-        printf '%s\\n' '200'
+        [ "${url##*/}" = "$KLOUDLLM_TEST_FAIL" ] && status=500
+        printf '%s\\n' "$status"
         """))
     curl.chmod(curl.stat().st_mode | stat.S_IXUSR)
 
@@ -64,7 +77,14 @@ def _run_manage(tmp_path: Path, *args: str) -> tuple[subprocess.CompletedProcess
         "KLOUDLLM_TEST_CAPTURE": str(capture),
         "PATH": f"{bin_dir}:{env['PATH']}",
         "KLOUDLLM_LEDGER_DIR": str(tmp_path / "ledger"),
+        "KLOUDLLM_TEST_FAIL": fail,
+        "KLOUDLLM_LITELLM_CONFIG_FILE": str(tmp_path / "config.yaml"),
     })
+    if config is not None:
+        (tmp_path / "config.yaml").write_text(config)
+    for name, content in (ledger or {}).items():
+        (tmp_path / "ledger").mkdir(exist_ok=True)
+        (tmp_path / "ledger" / name).write_text(json.dumps(content))
     result = subprocess.run(
         [BASH, str(ROOT / "scripts" / "manage.sh"), *args],
         cwd=ROOT, env=env, text=True, capture_output=True, check=False,
@@ -87,12 +107,32 @@ def test_an_app_gets_an_unrestricted_team_and_a_key_bound_to_it(tmp_path: Path) 
     assert "KEY: sk-app-1" in result.stdout
 
 
-def test_team_sync_leaves_unrestricted_teams_alone_and_lists_every_kind(tmp_path: Path) -> None:
+def test_team_sync_only_drops_models_that_left_the_catalogue(tmp_path: Path) -> None:
     result, calls = _run_manage(tmp_path, "team", "sync")
     assert result.returncode == 0, result.stderr
-    assert [c["body"]["team_id"] for c in calls] == ["restricted"]
-    models = calls[0]["body"]["models"]
-    assert "local/qwen3.8-27b" in models and "local/bge-m3" in models
+    # unrestricted and up-to-date teams untouched; nothing is ever added. A catalogue
+    # model with no node now (qwen3.8-flash) stays, and so does an OpenRouter model
+    # while there is no OpenRouter key to judge it by
+    assert calls == [{"path": "update", "body": {
+        "team_id": "restricted",
+        "models": ["local/bge-m3", "local/qwen3.8-flash", "openai/x", "openai/gpt-oss-20b",
+                   "meta-llama/x:free", "openrouter/*", "all-proxy-models"]}},
+        # a team without an alias (made in the LiteLLM UI) is read all the same
+        {"path": "update", "body": {"team_id": "noalias", "models": ["local/bge-m3"]}}]
+
+
+def test_team_sync_keeps_local_models_while_a_bare_endpoint_is_listed(tmp_path: Path) -> None:
+    # a bare-URL server's model names are known only while it answers
+    result, calls = _run_manage(tmp_path, "team", "sync",
+                                env_extra="VLLM_ENDPOINTS=http://down.test:8000\n")
+    assert result.returncode == 0, result.stderr
+    assert calls == []
+
+
+def test_a_team_without_models_gets_every_model(tmp_path: Path) -> None:
+    result, calls = _run_manage(tmp_path, "team", "create", "--alias", "lab")
+    assert result.returncode == 0, result.stderr
+    assert calls[0]["body"]["models"] == []
 
 
 def test_an_admin_app_key_is_owned_by_a_proxy_admin_user(tmp_path: Path) -> None:
@@ -102,3 +142,101 @@ def test_an_admin_app_key_is_owned_by_a_proxy_admin_user(tmp_path: Path) -> None
     assert calls[1]["body"] == {"user_id": "app-kloudchat", "user_role": "proxy_admin"}
     assert calls[2]["body"]["user_id"] == "app-kloudchat"
     assert calls[2]["body"]["team_id"] == "t-1"
+
+
+ROTATE_LEDGER = {
+    "teams.json": [{"team_alias": "app-kloudchat", "team_id": "t-k"}],
+    "keys.json": [
+        {"user_id": "", "key_alias": "app-kloudchat-key", "team_id": "t-k", "key": "sk-old"},
+        {"user_id": "u", "key_alias": "someone-else", "team_id": "t-x", "key": "sk-other"},
+    ],
+}
+
+
+def _ledger(tmp_path: Path) -> list[dict]:
+    return json.loads((tmp_path / "ledger" / "keys.json").read_text())
+
+
+def test_a_rotated_key_leaves_the_ledger(tmp_path: Path) -> None:
+    result, calls = _run_manage(tmp_path, "app", "rotate", "--name", "kloudchat", ledger=ROTATE_LEDGER)
+    assert result.returncode == 0, result.stderr
+    assert [c["path"] for c in calls] == ["update", "generate", "delete"]
+    assert calls[0]["body"]["key"] == "hash-old"
+    assert calls[0]["body"]["key_alias"].startswith("app-kloudchat-key-retired-")
+    assert calls[2]["body"] == {"keys": ["hash-old"]}
+    assert [(e["key_alias"], e["key"]) for e in _ledger(tmp_path)] == [
+        ("someone-else", "sk-other"), ("app-kloudchat-key", "sk-app-1")]
+
+
+def test_an_unrevoked_old_key_stays_marked_retired(tmp_path: Path) -> None:
+    result, _ = _run_manage(tmp_path, "app", "rotate", "--name", "kloudchat",
+                            fail="delete", ledger=ROTATE_LEDGER)
+    assert result.returncode == 0, result.stderr
+    assert "could not be revoked" in result.stderr
+    assert [(e["key_alias"], e["key"]) for e in _ledger(tmp_path)] == [
+        ("app-kloudchat-key-retired", "sk-old"), ("someone-else", "sk-other"),
+        ("app-kloudchat-key", "sk-app-1")]
+
+
+def test_a_failed_rotation_puts_the_old_key_back(tmp_path: Path) -> None:
+    result, calls = _run_manage(tmp_path, "app", "rotate", "--name", "kloudchat",
+                                fail="generate", ledger=ROTATE_LEDGER)
+    assert result.returncode == 1
+    assert [c["path"] for c in calls] == ["update", "generate", "update"]
+    assert calls[2]["body"] == {"key": "hash-old", "key_alias": "app-kloudchat-key"}
+    assert [e["key"] for e in _ledger(tmp_path)] == ["sk-old", "sk-other"]
+
+
+@pytest.mark.parametrize("models", [",", " , ,"])
+def test_an_empty_team_model_list_is_refused(tmp_path: Path, models: str) -> None:
+    result, calls = _run_manage(tmp_path, "team", "models", "--id", "t", "--models", models)
+    assert result.returncode == 1 and calls == []
+
+
+def test_team_models_all_lifts_the_list(tmp_path: Path) -> None:
+    result, calls = _run_manage(tmp_path, "team", "models", "--id", "t", "--models", "all")
+    assert result.returncode == 0, result.stderr
+    assert calls == [{"path": "update", "body": {"team_id": "t", "models": []}}]
+
+
+def test_team_models_trims_names(tmp_path: Path) -> None:
+    result, calls = _run_manage(tmp_path, "team", "models", "--id", "t", "--models", "local/bge-m3, local/qwen3.8-27b")
+    assert result.returncode == 0, result.stderr
+    assert calls[-1]["body"]["models"] == ["local/bge-m3", "local/qwen3.8-27b"]
+
+
+def test_an_app_key_carries_its_team_limits(tmp_path: Path) -> None:
+    result, calls = _run_manage(tmp_path, "app", "create", "--name", "kloudchat")
+    assert result.returncode == 0, result.stderr
+    assert calls[-1]["body"]["rpm_limit"] == 9000 and calls[-1]["body"]["tpm_limit"] == 100
+
+
+def test_a_team_limit_above_the_key_ceiling_is_capped(tmp_path: Path) -> None:
+    config = "litellm_settings:\n  upperbound_key_generate_params:\n    rpm_limit: 5000\n    tpm_limit: 10000000\n"
+    result, calls = _run_manage(tmp_path, "app", "create", "--name", "kloudchat", config=config)
+    assert result.returncode == 0, result.stderr
+    assert calls[-1]["body"]["rpm_limit"] == 5000 and calls[-1]["body"]["tpm_limit"] == 100
+    assert "key capped at the key ceiling (rpm_limit 9000 > ceiling 5000)" in result.stderr
+
+
+def test_team_sync_keeps_an_openrouter_model_excluded_for_now(tmp_path: Path) -> None:
+    # OR_MODEL_EXCLUDE (or a run policy) can lift; a named model stays on the team
+    result, calls = _run_manage(tmp_path, "team", "sync",
+                                env_extra="OPENROUTER_API_KEY=k\nOR_MODEL_EXCLUDE=openai/*\n")
+    assert result.returncode == 0, result.stderr
+    assert calls == [{"path": "update", "body": {
+        "team_id": "restricted",
+        "models": ["local/bge-m3", "local/qwen3.8-flash", "openai/gpt-oss-20b",
+                   "meta-llama/x:free", "openrouter/*", "all-proxy-models"]}},
+        {"path": "update", "body": {"team_id": "noalias", "models": ["local/bge-m3"]}}]
+
+
+@pytest.mark.parametrize("args, rpm, tpm", [
+    ((), 500, 1000000),
+    (("--rpm", "50", "--tpm", "9000"), 50, 9000),
+])
+def test_a_service_key_has_its_own_rate_limits(tmp_path: Path, args: tuple[str, ...], rpm: int, tpm: int) -> None:
+    # the key ceiling is sized for app keys; a service key does not inherit it
+    result, calls = _run_manage(tmp_path, "key", "issue", "--service", "crawler", *args)
+    assert result.returncode == 0, result.stderr
+    assert calls[-1]["body"]["rpm_limit"] == rpm and calls[-1]["body"]["tpm_limit"] == tpm

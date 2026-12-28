@@ -82,3 +82,13 @@ def test_compose_gives_the_portal_no_secret():
     assert set(portal["environment"]) <= {"PORTAL_PUBLIC_URL", "PORTAL_KEY_CONTACT", "PORTAL_TITLE"}
     assert all(v.endswith(":ro") for v in portal["volumes"])
     assert "litellm-data" not in portal["networks"]
+
+
+def test_internal_litellm_routes_are_refused_inside_the_litellm_block():
+    # nested ahead of the proxy, so the order does not rest on Caddy's sorting
+    block = _block(CADDYFILE, "handle /litellm/* {")
+    assert block.index("handle @litellm_internal") < block.index("reverse_proxy litellm:8000")
+    assert "respond `{\"error\":\"not available through the gateway\"}` 403" in block
+    matcher = _block(CADDYFILE, "@litellm_internal {")
+    assert "/litellm/health " in matcher and "/litellm/debug/*" in matcher
+    assert "not path /litellm/health/liveliness" in matcher

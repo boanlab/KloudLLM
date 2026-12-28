@@ -15,7 +15,7 @@ itself.
 |---|---|---|
 | OS | Linux amd64 or arm64 | Linux amd64 or arm64 |
 | Docker | Compose v2 | Compose v2, NVIDIA Container Toolkit |
-| Utilities | `jq curl rsync ssh` | `jq curl`, [`uv`](https://docs.astral.sh/uv/) |
+| Utilities | `jq curl rsync ssh` | `jq curl rsync`, [`uv`](https://docs.astral.sh/uv/) |
 | Python | 3.11+ with PyYAML | 3 with PyYAML, or `uv` |
 | Disk | 50 GB | its weights, plus about 35 GB |
 | RAM | 16 GB | 16 GB+ |
@@ -41,8 +41,9 @@ itself.
 
 - Container logs rotate per service (json-file, 50 MB × 5), on the GPU nodes
   too, whatever the Docker daemon's own settings.
-- Model servers require `NODE_API_KEY` on `/v1`, but `/health` and `/metrics`
-  are open: firewall the node ports to the orchestrator.
+- Model servers require `NODE_API_KEY` on `/v1` only; `/health`, `/metrics`,
+  `/tokenize`, `/rerank`, `/score`, `/pooling` and `/classify` answer without
+  it. Firewall the node ports to the orchestrator (below).
 
 ## GPU nodes
 
@@ -50,8 +51,10 @@ itself.
 |---|---|
 | NVIDIA GPU | GB10, RTX 5090, RTX PRO 5000/6000 Blackwell |
 | NVIDIA Container Toolkit | every model runs in a container |
+| NVIDIA driver | R580+ (the vLLM image is built on CUDA 13) |
 
-`node.sh install` checks GPU passthrough first.
+`node.sh install` checks GPU passthrough first, and CUDA inside the built
+image after it; an older driver fails there.
 
 `detect_gpu_class` (`lib.sh`) and `kloudllm/inventory.py` recognise those four;
 any other card is `unsupported`, and `node.sh install` warns. A catalogue
@@ -73,7 +76,10 @@ From the orchestrator, for every node in `nodes.yaml`:
 Each command pushes the repository to the node (`remote_dir`, default
 `KloudLLM` under the SSH user's home; `.env`, `nodes.yaml` and rendered files
 excluded), seeds a node `.env` when there is none, and runs
-`scripts/node.sh` there. On a node directly:
+`scripts/node.sh` there. The push deletes what the repository does not hold,
+so `remote_dir` must be a directory of its own: one that holds other files
+is refused, as are `/opt`-like top-level paths and `/home/<user>`. On a node
+directly:
 
 ```bash
 ./scripts/node.sh install [--image <tag>] [--omni-image <tag>] \
@@ -85,6 +91,11 @@ excluded), seeds a node `.env` when there is none, and runs
 # instances, health, cards; gpu-exporter
 ./scripts/node.sh status
 ```
+
+`download` keeps `.kloudllm-downloading` in a model's directory until every
+shard listed in its index is there; `check` treats a directory carrying it as
+missing, and the next `download` resumes it. Weights already on a node, from
+an earlier download or copied in, count as they are.
 
 `install --reinstall` re-pulls the images and rebuilds `kloudllm-vllm:local`;
 `--image` and `--omni-image` choose other upstream images and are recorded in
@@ -103,9 +114,41 @@ ssh <your-user>@<gpu-node> \
 ```
 
 The orchestrator as its own GPU node: list it in `nodes.yaml` (e.g.
-`user@localhost`) with key-based login to itself; `setup.sh nodes` runs
-`node.sh` locally for a local host, while the dry-run and `apply` still use
-SSH.
+`user@localhost`) with key-based login to itself, and set `address:` to its LAN
+IP: inside the gateway containers `localhost` is the container itself, so a
+loopback address is refused. `setup.sh nodes` runs `node.sh` locally for a
+local host, while the dry-run and `apply` still use SSH.
+
+A `host` that is an `~/.ssh/config` alias also needs `address:`, since the
+containers do not read the orchestrator's `/etc/hosts` or SSH config.
+
+### Firewall
+
+Docker-published ports bypass `ufw`. Filter them in the `DOCKER-USER` chain
+on each GPU node, allowing only the orchestrator:
+
+```bash
+ORCH=10.0.0.10   # orchestrator's LAN IP
+sudo iptables -I DOCKER-USER -p tcp ! -s "$ORCH" -m conntrack \
+  --ctorigdstport 8000:9999 --ctdir ORIGINAL -j DROP
+```
+
+Adjust the port range to the instance ports in `nodes.yaml` and
+`GPU_EXPORTER_PORT`, and persist the rule (e.g. `iptables-persistent`).
+
+That rule is for a dedicated GPU node. On an orchestrator that is also a GPU
+node, LiteLLM reaches the instances from a Docker subnet, and clients reach
+`GATEWAY_PORT`, which may sit in the range. Let both through ahead of the
+drop (`-I` puts each rule first, so these go after it):
+
+```bash
+sudo iptables -I DOCKER-USER -s 172.16.0.0/12 -j RETURN   # Docker subnets
+sudo iptables -I DOCKER-USER -p tcp -m conntrack \
+  --ctorigdstport 8080 --ctdir ORIGINAL -j RETURN         # GATEWAY_PORT
+```
+
+`docker network inspect kloudllm_kloudllm` shows the subnet when the daemon
+uses other address pools.
 
 **Adding a node**
 

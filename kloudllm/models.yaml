@@ -84,10 +84,10 @@ models:
       - --speculative-config
       - '{"method":"mtp","num_speculative_tokens":2}'
       - --trust-remote-code
-    # PLE table: mapped from the checkpoint on unified memory, pinned host RAM
-    # on a discrete card
+    # PLE table: read from the checkpoint files on unified memory, pinned host
+    # RAM on a discrete card
     args_by_class:
-      gb10: [--engram-config, '{"checkpoint_mapped": true}']
+      gb10: [--engram-config, '{"disk_offload": true}']
       default: [--engram-config, "{}"]
 
   # Transcription, /v1/audio/transcriptions. No external fallback.

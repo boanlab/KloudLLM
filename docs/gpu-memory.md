@@ -45,8 +45,8 @@ KV       = (bytes per token x max_len + sliding bytes per sequence)
   estimated from `config.json` (node, local cache under
   `~/.cache/kloudllm/models`, or the Hub with `HF_TOKEN`); a catalogue
   `weight` overrides both.
-- KV in fp8, on KV-bearing layers only; sliding-window layers cost a flat
-  amount per sequence. `kv_shards` is `min(tensor_parallel, kv heads)`, 1 for MLA.
+- KV in the model's `--kv-cache-dtype` (fp8, else bf16), on KV-bearing layers
+  only; sliding-window layers cost a flat amount per sequence. `kv_shards` is `min(tensor_parallel, kv heads)`, 1 for MLA.
 - Activation: 10 GiB for a generate runner, 2 GiB for pooling, capped at 12% of
   the card; a catalogue `activation` overrides.
 - Pooling and vllm-omni models hold no KV: weights plus activation.

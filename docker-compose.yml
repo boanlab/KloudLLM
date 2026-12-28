@@ -14,7 +14,7 @@ services:
   gateway:
     container_name: kloudllm-gateway
     logging: *logging
-    image: caddy:2-alpine
+    image: caddy:2.11.9-alpine
     restart: always
     ports:
       - "${GATEWAY_PORT:-8080}:8080"
@@ -127,6 +127,8 @@ services:
       # Bearer key for the GPU-node model servers
       NODE_API_KEY: ${NODE_API_KEY:-}
       LITELLM_LOG: ${LITELLM_LOG:-INFO}
+      # Served under the gateway's /litellm; unprefixed routes still answer
+      SERVER_ROOT_PATH: /litellm
       CONCURRENCY_GATE_CAPS: ${CONCURRENCY_GATE_CAPS:-}
       CONCURRENCY_GATE_TTL: ${CONCURRENCY_GATE_TTL:-1.5}
       CONCURRENCY_GATE_SCRAPE_TIMEOUT: ${CONCURRENCY_GATE_SCRAPE_TIMEOUT:-1.0}
