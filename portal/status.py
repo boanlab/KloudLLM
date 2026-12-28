@@ -2,7 +2,8 @@
 
 States: ``down`` no server up; ``saturated`` every up server at cap or queueing
 (gated models only, the 429 case); ``busy`` waiting, 75 % of cap or KV 90 %;
-``ok`` otherwise. ``partial``: some servers down.
+``ok`` otherwise. ``partial``: some servers down. ``unknown`` when metrics-shim
+gave no target list, so nothing can be said about any server.
 """
 
 from __future__ import annotations
@@ -157,12 +158,12 @@ class Poller:
             snap = Snapshot(at=time.time(), litellm=live is not None)
             targets: list[dict] = []
             if targets_text is None:
-                snap.error = "metrics-shim did not answer"
+                snap.error = "모니터링(metrics-shim)이 응답하지 않아 로컬 모델 상태를 알 수 없다."
             else:
                 try:
                     targets = json.loads(targets_text).get("targets") or []
                 except ValueError:
-                    snap.error = "metrics-shim answered garbage"
+                    snap.error = "모니터링(metrics-shim)의 응답을 읽을 수 없어 로컬 모델 상태를 알 수 없다."
             by_url = {t.get("url"): t for t in targets if t.get("url")}
             texts = await asyncio.gather(*(
                 self._text(client, f"{self.shim_url}/metrics/{t['name']}") for t in targets
@@ -172,13 +173,20 @@ class Poller:
         for model in models:
             if not model.local:
                 continue
+            if snap.error:
+                snap.models[model.name] = {
+                    "state": "unknown", "servers": len(model.servers), "up": 0, "partial": False,
+                    "running": 0, "waiting": 0, "capacity": None, "kv": None, "nodes": [],
+                }
+                continue
             servers = []
             for url in model.servers:
                 target = by_url.get(url)
                 servers.append(read_server(text_of.get(target["name"]) if target else None))
             state = model_state(model, servers)
-            state["nodes"] = sorted({
-                by_url[url].get("node") for url in model.servers if url in by_url and by_url[url].get("node")
+            state["nodes"] = sorted({  # nodes whose server answers
+                by_url[url].get("node") for url, server in zip(model.servers, servers, strict=True)
+                if server.up and url in by_url and by_url[url].get("node")
             })
             snap.models[model.name] = state
 

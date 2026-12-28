@@ -46,7 +46,7 @@ The field reference is at the bottom of `kloudllm/models.yaml`:
 
 | Field | Default | Effect |
 |---|---|---|
-| `id` | required | LiteLLM name `local/<id>` and vLLM's served name |
+| `id` | required | `local/<id>` is both the LiteLLM name and vLLM's served name |
 | `hf_repo` | required | Repository `node.sh download` fetches |
 | `dir` | `id` | Checkpoint directory under the node's `models_root` |
 | `port` | required | Host port of the first instance on a node |
@@ -54,7 +54,7 @@ The field reference is at the bottom of `kloudllm/models.yaml`:
 | `api` | from `runner` | API it serves (values below) |
 | `edits` | `false` | Image model that edits an input picture (`/v1/images/edits`) |
 | `max_len` | native context | Default `--max-model-len` |
-| `gpu_util` | the estimate | Default `--gpu-memory-utilization` (vLLM runners) |
+| `gpu_util` | the estimate | `--gpu-memory-utilization`; by card class (below) |
 | `tensor_parallel` | `1` | Default `--tensor-parallel-size` |
 | `concurrent_sessions` | `4` | Full-length sessions the KV estimate assumes |
 | `weight` | measured | Resident weight size for the estimate (see below) |
@@ -75,6 +75,10 @@ The field reference is at the bottom of `kloudllm/models.yaml`:
   `image` and `speech` on vllm-omni.
 - **`api`**: `chat`, `embedding`, `rerank`, `transcription`, `image` or
   `speech`.
+- **`gpu_util`**: a number for every card, or a map by card class
+  (`{gb10: 0.55, default: 0.9}`). A class the map does not name is sized from
+  the estimate. The shipped values are measured on GB10; `qwen3.8-flash` also
+  names the RTX PRO 6000 (0.92), as it takes the card to itself.
 - **`activation`**: 10 GiB, or 2 GiB for pooling, capped at 12% of the card.
 - **`gpu_classes`**: `gb10`, `rtx5090`, `pro5000`, `pro6000`.
 - **`weight`**: required for vllm-omni models.
@@ -174,7 +178,8 @@ card count are errors.
 2. Asks for confirmation (`-y`, or `YES=1` through `setup.sh`).
 3. Per node: writes `compose.node.yml` into `remote_dir`, sets
    `NODE_API_KEY` in the node's `.env`, runs the command below and waits for
-   every instance's `/health` (`--wait`, 1800 s).
+   every instance's `/health` (`--wait`; by default the longest
+   `start_period` + 120 s).
 
    ```bash
    docker compose -p kloudllm-node -f compose.node.yml \

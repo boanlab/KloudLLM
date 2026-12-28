@@ -345,6 +345,13 @@ or_capability_info() {
       ' 2>/dev/null || true
 }
 
+# model_info context line for a slug (twins, whose tool support is declared)
+or_context_info() {
+  or_catalogue 2>/dev/null \
+    | jq -r --arg s "$1" 'first(.data[] | select(.id == $s))
+        | .context_length // empty | "      max_input_tokens: \(.)"' 2>/dev/null || true
+}
+
 # Live price or declared fallback, USD per 1M tokens: or_price <slug> in|out [fallback]
 or_price() {
   local slug="$1" field="$2" fallback="${3:-}" key live
@@ -975,9 +982,15 @@ __litellm_call() {
   local args=(-s -w "\n%{http_code}" -X "$method" "${LITELLM_URL}${endpoint}")
   [[ -n "$payload" ]] && args+=(-H "Content-Type: application/json" --data-binary @-)
   local resp
-  resp=$(curl "${args[@]}" -H @<(printf 'Authorization: Bearer %s\n' "$LITELLM_MASTER_KEY") <<<"$payload")
+  # || true: under set -e a failed curl would exit before the 000 check below
+  resp=$(curl "${args[@]}" -H @<(printf 'Authorization: Bearer %s\n' "$LITELLM_MASTER_KEY") <<<"$payload") || true
   local code; code=$(echo "$resp" | tail -1)
   local body; body=$(echo "$resp" | sed '$d')
+  if [[ "$code" == 000 ]]; then
+    echo "ERROR: cannot reach LiteLLM at ${LITELLM_URL} — is the stack up? (./scripts/setup.sh up;" \
+         "GATEWAY_PORT or LITELLM_URL in .env)" >&2
+    return 1
+  fi
   if (( code < 200 || code >= 300 )); then
     echo "ERROR [HTTP $code]: $body" >&2; return 1
   fi
@@ -987,13 +1000,12 @@ __litellm_call() {
 litellm_post() { __litellm_call POST "$1" "$2"; }
 litellm_get()  { __litellm_call GET  "$1"; }
 
+# Team id for an alias, empty when there is none; fails when LiteLLM does not
+# answer (LiteLLM is asked every time: a local record goes stale on delete)
 team_id_by_alias() {
-  local alias="$1" cache="${DATA_DIR}/teams.json" id
-  if [[ -f "$cache" ]]; then
-    id=$(jq -r --arg a "$alias" '.[] | select(.team_alias == $a) | .team_id' "$cache" 2>/dev/null || true)
-    [[ -n "$id" ]] && { echo "$id"; return 0; }
-  fi
-  litellm_get "/team/list" | jq -r --arg a "$alias" '.[] | select(.team_alias == $a) | .team_id' 2>/dev/null || true
+  local list
+  list=$(litellm_get "/team/list") || return 1
+  jq -r --arg a "$1" 'first(.[] | select(.team_alias == $a) | .team_id) // empty' <<<"$list"
 }
 
 # ───────────────────────── multi-node dispatch ─────────────────────────

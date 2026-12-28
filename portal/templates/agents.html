@@ -9,17 +9,17 @@
 <form class="filters" method="get">
   <label>주 모델
     <select name="model" onchange="this.form.submit()">
-      {% for m in chats %}<option value="{{ m.name }}" {{ 'selected' if m.name == main }}>{{ m.name }}{{ ' (로컬)' if m.local }}</option>{% endfor %}
+      {% for m in chats %}<option value="{{ m.name }}" {{ 'selected' if m.name == main }}>{{ m.name }}{{ ' (로컬)' if m.local }}{{ ' · 도구 미지원' if not m.tools }}</option>{% endfor %}
     </select>
   </label>
   <label>가벼운 작업용 모델
     <select name="small" onchange="this.form.submit()">
-      {% for m in chats %}<option value="{{ m.name }}" {{ 'selected' if m.name == small }}>{{ m.name }}</option>{% endfor %}
+      {% for m in chats %}<option value="{{ m.name }}" {{ 'selected' if m.name == small }}>{{ m.name }}{{ ' (로컬)' if m.local }}{{ ' · 도구 미지원' if not m.tools }}</option>{% endfor %}
     </select>
   </label>
   <noscript><button>적용</button></noscript>
 </form>
-<p class="sub">도구 호출을 지원하는 모델을 고른다.</p>
+<p class="sub">도구 호출을 지원하는 모델을 고른다 (‘도구 미지원’ 표시가 없는 모델).</p>
 
 <nav class="toc">{% for g in guides %}<a href="#{{ g.id }}">{{ g.name }}</a>{% endfor %}</nav>
 {% for g in guides %}

@@ -8,6 +8,7 @@ A name is only ever one the settings produced: the request never picks an upstre
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -21,9 +22,13 @@ from targets import Target, discover, image_text
 LOG = logging.getLogger("metrics-shim")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
 
-SCRAPE_TIMEOUT_SEC = float(os.getenv("SCRAPE_TIMEOUT_SEC", "5.0"))
-#: Cache lifetime of node hostnames from gpu-exporter.
+#: Below the portal's 3 s, so a dead server is a 502 here rather than a portal timeout
+SCRAPE_TIMEOUT_SEC = float(os.getenv("SCRAPE_TIMEOUT_SEC", "2.5"))
+#: Cache lifetime of node hostnames from gpu-exporter; a failed lookup is retried sooner.
 HOSTNAME_TTL_SEC = 300.0
+HOSTNAME_RETRY_SEC = 30.0
+#: /metrics/targets never waits longer than this on a node's gpu-exporter.
+HOSTNAME_TIMEOUT_SEC = 1.0
 
 TARGETS: dict[str, Target] = {t.name: t for t in discover(dict(os.environ))}
 LOG.info("Metrics targets: %s", ", ".join(TARGETS) or "none")
@@ -73,14 +78,19 @@ def unique_label(address: str, addresses) -> str:
 async def _hostname(client: httpx.AsyncClient, address: str) -> str:
     """gpu-exporter's hostname for one node, else a short label without the address."""
     cached = _hostnames.get(address)
-    if cached and time.monotonic() - cached[0] < HOSTNAME_TTL_SEC:
+    if cached and time.monotonic() < cached[0]:
         return cached[1]
     gpu = next((t for t in TARGETS.values() if t.kind == "gpu" and t.address == address), None)
     name = unique_label(address, (t.address for t in TARGETS.values()))
-    if gpu and (response := await _get(client, f"{gpu.url}/metrics")) and response.status_code == 200:
-        if match := _NODE_INFO.search(response.text):
-            name = match.group(1)
-    _hostnames[address] = (time.monotonic(), name)
+    ttl = HOSTNAME_RETRY_SEC
+    if gpu:
+        try:
+            response = await asyncio.wait_for(_get(client, f"{gpu.url}/metrics"), HOSTNAME_TIMEOUT_SEC)
+        except TimeoutError:
+            response = None
+        if response and response.status_code == 200 and (match := _NODE_INFO.search(response.text)):
+            name, ttl = match.group(1), HOSTNAME_TTL_SEC
+    _hostnames[address] = (time.monotonic() + ttl, name)
     return name
 
 
@@ -92,15 +102,15 @@ async def health() -> dict:
 @app.get("/metrics/targets")
 async def targets() -> dict:
     async with httpx.AsyncClient(timeout=SCRAPE_TIMEOUT_SEC) as client:
-        rows = []
-        for target in TARGETS.values():
-            rows.append({
-                "name": target.name,
-                "kind": "gpu" if target.kind == "gpu" else "vllm",
-                "node": await _hostname(client, target.address),
-                "url": target.url,
-            })
-    return {"targets": rows}
+        addresses = sorted({t.address for t in TARGETS.values()})
+        names = dict(zip(addresses, await asyncio.gather(
+            *(_hostname(client, a) for a in addresses)), strict=True))
+    return {"targets": [{
+        "name": target.name,
+        "kind": "gpu" if target.kind == "gpu" else "vllm",
+        "node": names[target.address],
+        "url": target.url,
+    } for target in TARGETS.values()]}
 
 
 @app.get("/metrics/{name}", response_class=PlainTextResponse)

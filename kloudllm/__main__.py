@@ -65,12 +65,22 @@ def _load(required: bool = True) -> nodes.Cluster:
 
 
 def _selected(cluster: nodes.Cluster, key: Optional[str]) -> list[nodes.Node]:
+    """Nodes to act on: ``key`` alone, else every node not on hold. A hold node is
+    never checked, started or stopped, also when named."""
+    if not cluster.nodes:
+        print("error: nodes.yaml lists no node (a `nodes:` list of hosts)", file=sys.stderr)
+        raise SystemExit(2)
     if key:
         try:
-            return [cluster.node(key)]
+            node = cluster.node(key)
         except KeyError as e:
             print(f"error: {e.args[0]}", file=sys.stderr)
             raise SystemExit(2) from e
+        if node.hold:
+            print(f"error: node {node.id} is on hold (hold: true in nodes.yaml); "
+                  "nothing is checked, started or stopped there", file=sys.stderr)
+            raise SystemExit(2)
+        return [node]
     return [n for n in cluster.nodes if not n.hold]
 
 
@@ -115,7 +125,8 @@ def cmd_check(args) -> int:
     if not selected:
         print("no node to check (every node is on hold)")
         return 0
-    fits = _check_all(selected, offline=args.offline)
+    # the plan is checked before the download; starting (--live) needs the weights
+    fits = _check_all(selected, offline=args.offline, weights_required=args.live)
     for f in fits:
         print_fit(f)
     if not args.live:
@@ -154,19 +165,18 @@ def cmd_check(args) -> int:
     return rc
 
 
-def _check_all(selected, *, offline: bool) -> list:
+def _check_all(selected, *, offline: bool, weights_required: bool = True) -> list:
     """Each node's check; a progress line per probed node on stderr."""
     out = []
     for n in selected:
         if not offline:
             print(f"· probing {n.id} ({n.host}) over SSH ...", file=sys.stderr, flush=True)
-        out.append(fit.check_node(n, offline=offline))
+        out.append(fit.check_node(n, offline=offline, weights_required=weights_required))
     return out
 
 
 def cmd_render(args) -> int:
-    cluster = _load()
-    node = cluster.node(args.node)
+    (node,) = _selected(_load(), args.node)
     f = fit.check_node(node, offline=args.offline)
     if not f.ok:
         print_fit(f)
@@ -319,7 +329,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--node")
     p.add_argument("-y", "--yes", action="store_true", help="no confirmation")
     p.add_argument("--force", action="store_true", help="apply a node that does not fit")
-    p.add_argument("--wait", type=int, default=1800, help="seconds to wait for health")
+    p.add_argument("--wait", type=int, default=None,
+                   help="seconds to wait for health (default: the longest start_period + 120)")
     p.set_defaults(func=cmd_apply)
 
     p = sub.add_parser("endpoints", help="where each model answers")

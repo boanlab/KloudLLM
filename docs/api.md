@@ -153,6 +153,29 @@ carry them):
 - `input_cost_per_token`, `output_cost_per_token` (all): 0 for local and free
   models.
 
+Each deployment's `litellm_params.api_base` comes along, so any key that reads
+`/model/info` sees the node URLs; the gateway strips them only from the
+`X-Litellm-Model-Api-Base` response header.
+
+## Thinking on local models
+
+The local chat models start with thinking off. A request turns it on, for that
+request only, with any of these (`callbacks/local_thinking.py`):
+
+| Field | On | Off |
+|---|---|---|
+| `reasoning_effort` (chat completions) | `low`, `medium`, `high` | `none`, `minimal` |
+| `thinking` (Anthropic `/v1/messages`) | `{"type": "enabled"}`, `adaptive` | `{"type": "disabled"}` |
+| `chat_template_kwargs` | `{"enable_thinking": true}` | `false` |
+
+The reasoning comes back in `reasoning_content` (chat completions) or a
+`thinking` block (`/v1/messages`). Two routes leave it off:
+
+- **Streamed `/v1/messages`** (Claude Code): LiteLLM 1.83.7 would stream the
+  reasoning inside a text block, which Claude Code rejects and then repeats
+  the turn unstreamed; the switch is ignored there.
+- **`/v1/responses`** (Codex): LiteLLM does not pass the switch on.
+
 ## Saturation: 429 `local_saturated`
 
 LiteLLM would queue a request on a busy vLLM rather than fail it. The
@@ -196,8 +219,9 @@ other `*_fallbacks`, `mock_*`, `api_base`, `base_url`, `api_key`,
 on every route before routing (`callbacks/request_guard.py`): 400, with
 `error.type` `field_not_allowed`, `error.param` the field, and the header
 `X-KloudLLM-Error: field_not_allowed` (not on `/v1/messages`, where LiteLLM
-drops it; `error.type` is there). LiteLLM refuses some of them itself first,
-with its own 400.
+drops it; `error.type` is there). LiteLLM refuses some of them itself first:
+`api_base` and `base_url` with 401 `auth_error` ("Rejected Request: api_base
+is not allowed"), which is about the field, not the key.
 
 ## Keys
 
@@ -210,6 +234,8 @@ application gets a team and a key bound to it:
 # new key; the old one is revoked
 ./scripts/manage.sh app rotate --name kloudchat
 ./scripts/manage.sh app list
+# revoke its keys, remove its team (and admin user) and its ledger entries
+./scripts/manage.sh app delete --name kloudchat
 ```
 
 - **Team**: `app-<name>`; no `--models` means every model, now and later.

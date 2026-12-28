@@ -71,6 +71,8 @@ services:
       PORTAL_PUBLIC_URL: ${PORTAL_PUBLIC_URL:-}
       PORTAL_KEY_CONTACT: ${PORTAL_KEY_CONTACT:-}
       PORTAL_TITLE: ${PORTAL_TITLE:-KloudLLM}
+      # the gate's cap overrides, so the portal predicts the same 429s
+      CONCURRENCY_GATE_CAPS: ${CONCURRENCY_GATE_CAPS:-}
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9300/portal/health')"]
       interval: 30s

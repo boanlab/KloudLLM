@@ -26,6 +26,7 @@ _INSTANCE_FIELDS = {
     "id", "name", "port", "cards", "max_len", "gpu_util", "tensor_parallel",
     "concurrent_sessions", "args", "env",
 }
+_DEFAULT_FIELDS = frozenset({"remote_dir", "models_root", "gpu_exporter"})
 _NODE_FIELDS = {
     "host", "address", "gpu", "cards", "card_memory", "models", "hold",
     "gpu_exporter", "remote_dir", "models_root",
@@ -180,7 +181,17 @@ def load(path: Path | str, catalog: dict[str, ModelSpec]) -> Cluster:
         ValueError: a malformed node or instance.
     """
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        raise ValueError("nodes.yaml: expected `defaults:` and `nodes:` at the top")
+    foreign = sorted(set(data) - {"defaults", "nodes"})
+    if foreign:
+        raise ValueError(f"nodes.yaml: unknown top-level fields {', '.join(map(str, foreign))} "
+                         "(defaults, nodes)")
     defaults = data.get("defaults") or {}
+    foreign = sorted(set(defaults) - _DEFAULT_FIELDS)
+    if foreign:
+        raise ValueError(f"nodes.yaml: defaults: unknown fields {', '.join(map(str, foreign))} "
+                         f"({', '.join(sorted(_DEFAULT_FIELDS))})")
     entries = data.get("nodes") or []
     hosts = []
     for i, n in enumerate(entries):

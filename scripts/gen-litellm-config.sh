@@ -69,6 +69,7 @@ emit_or_free() {
   echo "    model_info:"
   echo "      input_cost_per_token: 0.0"
   echo "      output_cost_per_token: 0.0"
+  or_capability_info "$slug"
   or_policy_info "$slug"
   or_reasoning_info "$slug"
 }
@@ -104,6 +105,7 @@ emit_or_twin() {  # $1=or-slug  $2=in_pm  $3=out_pm
   echo "      supports_tool_choice: true"
   echo "      input_cost_per_token: $(per_token_cost "$2")"
   echo "      output_cost_per_token: $(per_token_cost "$3")"
+  or_context_info "$1"
   or_reasoning_info "$1"
   or_policy_info "$1"
 }

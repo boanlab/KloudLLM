@@ -76,3 +76,14 @@ def test_other_requests_are_left_alone(thinking, data) -> None:
     before = dict(data)
     assert not thinking.apply(data)
     assert data == before
+
+
+def test_a_streamed_anthropic_request_keeps_thinking_off(thinking) -> None:
+    # LiteLLM's Anthropic stream would put the reasoning inside a text block
+    data = {"model": "local/qwen3.8-27b", "stream": True, "thinking": {"type": "enabled", "budget_tokens": 1024}}
+    assert not thinking.apply(data, "anthropic_messages")
+    assert "chat_template_kwargs" not in data
+    unstreamed = {"model": "local/qwen3.8-27b", "thinking": {"type": "enabled", "budget_tokens": 1024}}
+    assert thinking.apply(unstreamed, "anthropic_messages")
+    streamed_chat = {"model": "local/qwen3.8-27b", "stream": True, "reasoning_effort": "high"}
+    assert thinking.apply(streamed_chat, "acompletion")

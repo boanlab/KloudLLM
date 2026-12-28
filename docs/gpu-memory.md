@@ -56,7 +56,7 @@ KV       = (bytes per token x max_len + sliding bytes per sequence)
 ### Charge
 
 Each vLLM instance is charged its `--gpu-memory-utilization` share of the card:
-the instance's `gpu_util`, else the catalogue's, else the estimate rounded up
+the instance's `gpu_util`, else the catalogue's for the card class, else the estimate rounded up
 to 0.01 (0.05–0.95). vllm-omni instances are charged their need. An instance
 without `cards` is charged on cards `0..tensor_parallel-1`, as vLLM takes them
 with every card visible.
@@ -66,10 +66,14 @@ Outcomes:
 - **A card's charges exceed its budget**: shown as
   `✗ card N: ... charged, ... available`. The node does not fit; `apply`
   refuses it without `--force`.
-- **Wrong card class or architecture, cards the node lacks, weights missing,
-  `max_len` above native**: `✗` under the instance. The node does not fit.
-- **A declared `gpu_util` below the estimate**: a `·` note. Fits; vLLM serves
-  fewer concurrent sequences than assumed.
+- **Wrong card class or architecture, cards the node lacks, `max_len` above
+  native**: `✗` under the instance. The node does not fit.
+- **Weights missing**: `✗` for `apply` and `check --live`; a plain `check`,
+  run before the download, notes it as `· weights not downloaded yet`.
+- **A declared `gpu_util` below weights + activation + one `max_len`
+  sequence**: `✗` under the instance; vLLM would not start.
+- **A declared `gpu_util` below the estimate, above that floor**: a `·` note.
+  Fits; vLLM serves fewer concurrent sequences than assumed.
 - **No `cards` on a multi-card node**: a `·` note. Fits; takes card 0 (and
   up).
 
@@ -78,11 +82,11 @@ $ KLOUDLLM_NODES_FILE=nodes.example.yaml \
     python3 -m kloudllm check --offline --node 11
 ■ 11 (ops@10.0.0.11) — pro6000, 1 x 96 GiB [declared]
   INSTANCE                 CARDS   PORT  MAX_LEN  UTIL    NEED   TAKES  STATE
-  qwen3.8-27b              0       8001   131072  0.66   39.9G   63.1G
+  qwen3.8-27b              0       8001   131072  0.66   48.9G   63.1G
   bge-m3                   0       8003     8192  0.05    3.7G    4.8G
   bge-reranker-v2-m3       0       8009     8192  0.05    3.7G    4.8G
-  whisper-large-v3         0       9000      448  0.14   10.2G   13.4G
-  card 0: 86.0 / 88.0 GiB
+  whisper-large-v3         0       9000      448  0.15   13.4G   14.3G
+  card 0: 87.0 / 88.0 GiB
   → fits
 ```
 
@@ -180,7 +184,7 @@ For `qwen3.8-27b` at the native 262144, the need is weights + activation +
 | Card | Memory | `qwen3.8-27b` | `qwen3.8-flash` |
 |---|---:|---|---|
 | RTX 5090 | 32 G | ✗ at 256K | ✗ |
-| RTX PRO 5000 | 48 G | ○ 1 session | ✗ |
+| RTX PRO 5000 | 48 G | ○ 1 session (`concurrent_sessions: 1`) | ✗ |
 | RTX PRO 6000 | 96 G | ○ 4 sessions | ○ alone, 2 sessions |
 | GB10 | 128 G (unified) | ○ 4 sessions | ○ alone, 8 sessions |
 

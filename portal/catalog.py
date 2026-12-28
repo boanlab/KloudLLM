@@ -5,6 +5,7 @@ Only server URLs leave `litellm_params`, for the status poller.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from dataclasses import dataclass, field
@@ -117,9 +118,23 @@ def _hf_repos(path: Path | None) -> dict[str, str]:
     return {m["id"]: m["hf_repo"] for m in data.get("models") or [] if m.get("id") and m.get("hf_repo")}
 
 
-def parse(config: dict, hf_repos: dict[str, str] | None = None) -> list[Model]:
-    """Models in config order, one per name."""
+def cap_overrides(env: str | None = None) -> dict[str, int]:
+    """CONCURRENCY_GATE_CAPS ({"local/<model>": n}, 0 = no gate), as the gate reads it."""
+    env = os.environ.get("CONCURRENCY_GATE_CAPS") if env is None else env
+    if not env:
+        return {}
+    try:
+        return {str(k): int(v) for k, v in json.loads(env).items()}
+    except (ValueError, TypeError, AttributeError):
+        log.warning("bad CONCURRENCY_GATE_CAPS, using the declared caps")
+        return {}
+
+
+def parse(config: dict, hf_repos: dict[str, str] | None = None,
+          caps: dict[str, int] | None = None) -> list[Model]:
+    """Models in config order, one per name; ``caps`` over the declared caps."""
     hf_repos = hf_repos or {}
+    caps = caps or {}
     models: dict[str, Model] = {}
     for entry in config.get("model_list") or []:
         name = entry.get("model_name")
@@ -143,7 +158,7 @@ def parse(config: dict, hf_repos: dict[str, str] | None = None) -> list[Model]:
                 price_out=_per_million(info.get("output_cost_per_token")),
                 price_request=float(info.get("output_cost_per_request") or 0),
                 twin=info.get("kloudllm_openrouter_twin"),
-                cap=info.get("kloudllm_max_inflight"),
+                cap=caps.get(name, info.get("kloudllm_max_inflight")),
                 engine=info.get("kloudllm_engine"),
                 kv_cache=info.get("kloudllm_kv_cache"),
                 hf_repo=hf_repos.get(name.removeprefix("local/")) if local else None,
@@ -185,7 +200,7 @@ class Catalog:
                 # not cached: a later chmod or rewrite is picked up
                 log.warning("cannot read %s: %s", self.config_path, e)
                 return self._models
-            self._models = parse(config, _hf_repos(self.catalog_path))
+            self._models = parse(config, _hf_repos(self.catalog_path), cap_overrides())
             self._stamp = stamp
         return self._models
 

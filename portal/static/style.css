@@ -95,6 +95,7 @@ table.models .num { text-align: right; white-space: nowrap; font-family: var(--m
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--down); display: inline-block; flex: none; }
 .ok .dot { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent); }
 .busy .dot { background: var(--busy); } .saturated .dot { background: var(--sat); } .down .dot { background: var(--down); }
+.unknown .dot { background: var(--muted); }
 .down { color: var(--muted); }
 .health .dot { box-shadow: none; }
 .node h3 .st, .health .st { padding: 0; background: none; }

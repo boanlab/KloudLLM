@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 
 from catalog import KINDS, Catalog
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -47,11 +47,11 @@ def base_url(request: Request) -> str:
     return f"{proto}://{host}"
 
 
-def _page(request: Request, template: str, active: str, **context) -> HTMLResponse:
+def _page(request: Request, template: str, active: str, status_code: int = 200, **context) -> HTMLResponse:
     return templates.TemplateResponse(request, template, {
         "prefix": PREFIX, "active": active, "base": base_url(request),
         "key_env": KEY_ENV, "key_contact": KEY_CONTACT, "site": SITE_NAME, **context,
-    })
+    }, status_code=status_code)
 
 
 def _default_chat(models) -> tuple[str, str, int | None]:
@@ -77,7 +77,7 @@ async def models_page(request: Request):
 async def model_page(request: Request, name: str):
     model = CATALOG.get(name)
     if model is None:
-        raise HTTPException(404, "unknown model")
+        return _page(request, "missing.html", "models", status_code=404, name=name)
     base = base_url(request)
     twin = CATALOG.get(model.twin) if model.twin else None
     return _page(request, "model.html", "models", model=model, twin=twin,
@@ -108,7 +108,11 @@ async def agents_page(request: Request, model: str = "", small: str = ""):
 
 @router.get("/api", response_class=HTMLResponse)
 async def api_page(request: Request):
-    return _page(request, "api.html", "api", kinds=KINDS)
+    models = CATALOG.models()
+    main, _, _ = _default_chat(models)
+    picked = CATALOG.get(main)
+    twin = picked.twin if picked and picked.twin and CATALOG.get(picked.twin) else None
+    return _page(request, "api.html", "api", kinds=KINDS, example_model=main, example_twin=twin)
 
 
 @router.get("/api/models")

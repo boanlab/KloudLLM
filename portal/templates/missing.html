@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}없는 모델 · {{ site }}{% endblock %}
+{% block body %}
+<p class="crumb"><a href="{{ prefix }}/">모델</a> / {{ name }}</p>
+<section class="hero">
+  <h1 class="mono">{{ name }}</h1>
+  <p>이 이름의 모델은 지금 등록되어 있지 않다. <a href="{{ prefix }}/">모델 목록</a>에서 이름을 확인한다.</p>
+</section>
+{% endblock %}

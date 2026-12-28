@@ -45,10 +45,12 @@ A local model's state follows the concurrency gate:
 | `saturated` | Every answering server is full; a request now gets 429 |
 | `busy` | A server is under load (below) |
 | `down` | No server answers |
+| `unknown` | No target list from metrics-shim (banner on every page) |
 | `ok` | Otherwise; `(n/m)` when only n of m servers answer |
 
 - **`saturated`**: chat models only. Every answering server has
   `kloudllm_max_inflight` requests running or a request waiting.
+  `CONCURRENCY_GATE_CAPS` overrides the cap here as it does in the gate.
 - **`busy`**: a server has requests waiting, 75 % of its cap running, or its
   KV cache 90 % full.
 

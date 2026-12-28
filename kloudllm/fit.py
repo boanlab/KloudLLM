@@ -155,8 +155,9 @@ def bind(spec: ModelSpec, node: Node, capacity: Capacity, *, remote: bool) -> Mo
 
 
 def evaluate(node: Node, capacity: Capacity, bound: dict[str, ModelSpec],
-             failed: dict[str, str]) -> NodeFit:
-    """Charge every instance of ``node`` on its cards."""
+             failed: dict[str, str], *, weights_required: bool = True) -> NodeFit:
+    """Charge every instance of ``node`` on its cards. Missing weights fail it, or
+    are a note when not ``weights_required`` (a plan checked before the download)."""
     fit = NodeFit(node=node, capacity=capacity, card_use=[0] * capacity.card_count)
     fit.notes.extend(capacity.notes)
     for inst in node.instances:
@@ -176,8 +177,12 @@ def evaluate(node: Node, capacity: Capacity, bound: dict[str, ModelSpec],
             row.problems.append(f"needs cards {list(cards)}; the node has {capacity.card_count}")
             continue
         if capacity.checkpoints is not None and spec.dir not in capacity.checkpoints:
-            row.problems.append(f"weights missing or incomplete: {node.models_root}/{spec.dir} "
-                                f"(scripts/node.sh download {spec.id})")
+            if weights_required:
+                row.problems.append(f"weights missing or incomplete: {node.models_root}/{spec.dir} "
+                                    f"(setup.sh nodes download --node {node.id})")
+            else:
+                row.notes.append(f"weights not downloaded yet: {node.models_root}/{spec.dir} "
+                                 f"(setup.sh nodes download, or setup.sh all, before apply)")
         if not inst.cards and capacity.card_count > 1:
             row.notes.append(f"no `cards`: takes card{'s' if len(cards) > 1 else ''} "
                              f"{', '.join(map(str, cards))}")
@@ -195,10 +200,19 @@ def evaluate(node: Node, capacity: Capacity, bound: dict[str, ModelSpec],
             row.charge = row.need
         else:
             row.suggested = sizing.gpu_util_for(row.need, capacity.card_total)
-            declared = inst.gpu_util if inst.gpu_util is not None else spec.gpu_util
+            declared = inst.gpu_util if inst.gpu_util is not None else spec.util_for(capacity.gpu_class)
             row.gpu_util = declared if declared is not None else row.suggested
             row.charge = math.ceil(row.gpu_util * capacity.card_total)
-            if declared is not None and row.charge < row.need:
+            # vLLM refuses to start without KV for one max_len sequence
+            floor = sizing.per_card_need(
+                spec, max_len=row.max_len, sessions=1, tp=inst.tensor_parallel,
+                card_bytes=capacity.card_total, args=launch_args(spec, inst, capacity.gpu_class))
+            if declared is not None and row.charge < floor:
+                row.problems.append(
+                    f"gpu_util {declared:.2f} holds {row.charge / GB:.1f} GiB; weights, activation and "
+                    f"one {row.max_len // 1024}K sequence need {floor / GB:.1f} GiB "
+                    f"({sizing.gpu_util_for(floor, capacity.card_total):.2f}) — vLLM would not start")
+            elif declared is not None and row.charge < row.need:
                 row.notes.append(
                     f"gpu_util {declared:.2f} holds {row.charge / GB:.1f} GiB; the estimate for "
                     f"{row.max_len // 1024}K x {row.sessions} sessions is {row.need / GB:.1f} GiB "
@@ -214,7 +228,7 @@ def evaluate(node: Node, capacity: Capacity, bound: dict[str, ModelSpec],
     return fit
 
 
-def check_node(node: Node, *, offline: bool) -> NodeFit:
+def check_node(node: Node, *, offline: bool, weights_required: bool = True) -> NodeFit:
     """Probe (or read the declared) capacity, bind the node's models and charge them."""
     capacity, error = declared_capacity(node) if offline else probed_capacity(node)
     if capacity is None:
@@ -229,4 +243,4 @@ def check_node(node: Node, *, offline: bool) -> NodeFit:
             bound[spec.id] = bind(spec, node, capacity, remote=not offline)
         except FileNotFoundError as e:
             failed[spec.id] = str(e)
-    return evaluate(node, capacity, bound, failed)
+    return evaluate(node, capacity, bound, failed, weights_required=weights_required)

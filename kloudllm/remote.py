@@ -110,7 +110,7 @@ def other_vllm_containers(fit: NodeFit) -> list[str]:
     return sorted(c for c in running if c.startswith(OTHER_VLLM_PREFIXES))
 
 
-def apply(fit: NodeFit, *, api_key: str, wait: int, log: Log) -> ApplyResult:
+def apply(fit: NodeFit, *, api_key: str, wait: Optional[int], log: Log) -> ApplyResult:
     """Write the node's compose file and bring its instances to it."""
     node = fit.node
     if fit.capacity is None:
@@ -135,8 +135,9 @@ def apply(fit: NodeFit, *, api_key: str, wait: int, log: Log) -> ApplyResult:
         return ApplyResult(node, False, error=f"compose up: {out[-2000:]}{hint}")
     if not fit.rows:
         return ApplyResult(node, True)
-    longest = max(r.instance.model.start_period for r in fit.rows)
-    deadline = time.monotonic() + min(wait, longest + 120)
+    if wait is None:
+        wait = max(r.instance.model.start_period for r in fit.rows) + 120
+    deadline = time.monotonic() + wait
     urls = {r.instance.name: node.url(r.instance) for r in fit.rows}
     healthy = wait_healthy(urls, deadline, log)
     missing = [n for n, t in healthy.items() if t is None]

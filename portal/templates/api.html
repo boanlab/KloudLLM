@@ -45,11 +45,19 @@
   </tbody>
 </table>
 
+<h2>로컬 모델의 thinking</h2>
+<p>로컬 채팅 모델은 thinking 이 꺼진 채로 답한다. 요청마다 켤 수 있다:
+<code>reasoning_effort</code> 가 <code>low</code>·<code>medium</code>·<code>high</code> 이면 켜지고
+<code>none</code>·<code>minimal</code> 이면 꺼진다. Anthropic 형식은 <code>thinking: {"type": "enabled"}</code>.
+추론은 <code>reasoning_content</code> 로 온다.
+스트리밍 <code>/v1/messages</code>(Claude Code)와 <code>/v1/responses</code>(Codex)에서는 켜지지 않는다.</p>
+
 <h2>오류</h2>
 <table class="models">
   <thead><tr><th>코드</th><th>뜻</th><th>할 일</th></tr></thead>
   <tbody>
     <tr><td>401</td><td>키 없음 또는 오류</td><td>키 확인</td></tr>
+    <tr><td>401 <code>team_model_access_denied</code></td><td>키에 허용되지 않은 모델</td><td><code>/v1/models</code> 로 쓸 수 있는 모델 확인</td></tr>
     <tr><td>403 / 400</td><td>권한 없음 또는 예산 초과</td><td>{{ key_contact }}에게 문의</td></tr>
     <tr><td>404 / 400</td><td>없는 모델</td><td><a href="{{ prefix }}/">모델명</a> 확인</td></tr>
     <tr><td>429 <code>local_saturated</code></td><td>로컬 모델 포화</td><td>재시도 또는 OpenRouter 버전 사용</td></tr>
@@ -57,5 +65,5 @@
     <tr><td>5xx</td><td>모델 서버 중지</td><td><a href="{{ prefix }}/status">상태</a> 확인</td></tr>
   </tbody>
 </table>
-{{ code('python', 'import os, time\nfrom openai import OpenAI, RateLimitError\n\nclient = OpenAI(base_url="' ~ base ~ '/v1", api_key=os.environ["' ~ key_env ~ '"])\n\ndef chat(messages, model="local/qwen3.8-27b", fallback="qwen/qwen3.8-27b"):\n    try:\n        return client.chat.completions.create(model=model, messages=messages)\n    except RateLimitError as e:\n        if e.response.headers.get("x-kloudllm-error") != "local_saturated":\n            raise\n        if fallback:  # 외부로 보내도 되는 데이터일 때만\n            return client.chat.completions.create(model=fallback, messages=messages)\n        time.sleep(int(e.response.headers.get("retry-after", "3")))\n        return client.chat.completions.create(model=model, messages=messages)', '429 처리 예시') }}
+{{ code('python', 'import os, time\nfrom openai import OpenAI, RateLimitError\n\n# max_retries=0: 그렇지 않으면 SDK 가 429 를 먼저 스스로 재시도한다\nclient = OpenAI(base_url="' ~ base ~ '/v1", api_key=os.environ["' ~ key_env ~ '"], max_retries=0)\n\ndef chat(messages, model="' ~ example_model ~ '", fallback=' ~ ('"' ~ example_twin ~ '"' if example_twin else 'None') ~ '):\n    try:\n        return client.chat.completions.create(model=model, messages=messages)\n    except RateLimitError as e:\n        if e.response.headers.get("x-kloudllm-error") != "local_saturated":\n            raise\n        if fallback:  # 외부로 보내도 되는 데이터일 때만\n            return client.chat.completions.create(model=fallback, messages=messages)\n        time.sleep(int(e.response.headers.get("retry-after", "3")))\n        return client.chat.completions.create(model=model, messages=messages)', '429 처리 예시') }}
 {% endblock %}
