@@ -1,6 +1,6 @@
 # The only published entry point.
 #
-#   /litellm/*   → litellm root   (admin API and UI)
+#   /litellm/*   → litellm        (admin API and UI; SERVER_ROOT_PATH=/litellm)
 #   /v1/*        → litellm /v1    (OpenAI-compatible clients)
 #   /metrics/*   → metrics-shim   (GPU-node /metrics; /metrics/targets lists names)
 #   /portal*     → portal         (read-only pages, no key)
@@ -25,11 +25,27 @@
 		respond `{"status":"ok"}` 200
 	}
 
-	# LiteLLM root: admin API and UI, authenticated by LiteLLM
-	handle_path /litellm* {
-		reverse_proxy litellm:8000 {
-			# Streamed responses forwarded immediately
-			flush_interval -1
+	# LiteLLM routes that call every deployment or expose internals to any key;
+	# operators use them inside the container
+	@litellm_internal {
+		path /litellm/health /litellm/health/* /litellm/debug/* /litellm/memory-usage*
+		not path /litellm/health/liveliness /litellm/health/liveness /litellm/health/readiness
+	}
+
+	# LiteLLM admin API and UI, authenticated by LiteLLM. Served under its own
+	# root path (SERVER_ROOT_PATH), so the UI's assets and API calls stay here.
+	# The internal routes are refused inside this block, ahead of the proxy,
+	# whatever order Caddy sorts sibling handle blocks in
+	handle /litellm/* {
+		handle @litellm_internal {
+			header Content-Type application/json
+			respond `{"error":"not available through the gateway"}` 403
+		}
+		handle {
+			reverse_proxy litellm:8000 {
+				# Streamed responses forwarded immediately
+				flush_interval -1
+			}
 		}
 	}
 

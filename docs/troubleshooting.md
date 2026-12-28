@@ -26,12 +26,14 @@ curl -sf -H "Authorization: Bearer $KEY" http://localhost:8080/v1/models \
 
 - `✗ card N: X GiB charged, Y GiB available`: lower `gpu_util` or `max_len`
   of an instance on that card, or move one to another card (`cards`) or node.
-- `✗ weights missing: ...`: `./scripts/setup.sh nodes download --node <id>`.
+- `✗ weights missing or incomplete: ...`: `./scripts/setup.sh nodes download
+  --node <id>`; an interrupted download (`.kloudllm-downloading` left in the
+  directory) resumes.
 - `✗ needs a gb10 or pro6000 card`: the model's `gpu_classes` exclude this
   card.
 - `✗ max_len N is above the native M`: lower `max_len`.
-- `✗ no answer: ...`: SSH to the node fails; `check --offline` works from
-  `card_memory` meanwhile.
+- `✗ no answer: unreachable over SSH` (verdict `UNREACHABLE`): SSH to the
+  node fails; `check --offline` works from `card_memory` meanwhile.
 - `· gpu_util ...` with `vLLM serves fewer concurrent sequences`: it fits, but
   the declared share holds less KV than `concurrent_sessions` at `max_len`.
   Raise `gpu_util` or accept it.
@@ -41,11 +43,12 @@ and reality disagree, `nodes check --live --node <id>` settles it.
 
 ## nodes apply reports failures
 
-`apply` prints `✗ <node>: ...` per failed node and exits 1; the other nodes are
-applied, and `.env` gets the endpoints of all of them. `setup.sh nodes apply`
-then stops before regenerating the LiteLLM config: run `./scripts/setup.sh config`
-once the node is fixed. Inside `setup.sh all` a failure is a warning and the run
-continues.
+`apply` prints `✗ <node>: ...` per failed node, and skips a node that does not
+answer over SSH. The other nodes are applied, `.env` gets the endpoints of all
+of them, LiteLLM is refreshed, and the exit status is 3. Requests to a failed
+node's models fail until it is fixed and applied again
+(`nodes apply --node <id>`). Exit 1 means nothing was applied: a node does
+not fit, or none answered.
 
 ```bash
 ./scripts/setup.sh nodes status --node <id>
@@ -192,10 +195,14 @@ grep -E '^(NODE_|VLLM_|IMAGE_)ENDPOINTS' .env
 - A `local/*` model missing: no URL for it in the endpoint keys (is it in
   `nodes.yaml`, not on a `hold` node, and applied?). Then `./scripts/setup.sh config`.
 - Listed for the master key but not for an application key: the app's team has
-  a model list without it; `./scripts/manage.sh team sync`, or an app team with
-  no list (every model).
+  a model list without it; add it with `./scripts/manage.sh team models`, or
+  use an app team with no list (every model).
 - An OpenRouter model missing: `OR_PROVIDER_ALLOW`, `OR_MODEL_EXCLUDE` or the
   run policy left it out; the generator logs one line naming them.
+- Missing from the portal only: the portal reads
+  `services/litellm/config.yaml`, which is world-readable only while every
+  secret in it is an `os.environ/` reference. The generator names where a
+  literal secret sits and keeps the file 0600; move the value into `.env`.
 
 ## 429 local_saturated
 

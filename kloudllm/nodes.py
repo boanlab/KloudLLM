@@ -145,6 +145,34 @@ def _build_instances(where: str, entries: list, catalog: dict[str, ModelSpec]) -
     return tuple(out)
 
 
+_LOOPBACK = re.compile(r"^(localhost|127\.\d+\.\d+\.\d+|::1|\[::1\])$", re.IGNORECASE)
+
+
+def _address(host: str, n: dict) -> str:
+    """Where the gateway containers reach the node; loopback would be their own."""
+    address = str(n.get("address") or host.rpartition("@")[2]).strip()
+    if _LOOPBACK.match(address):
+        raise ValueError(f"nodes.yaml: {host}: address {address!r} is loopback, which inside "
+                         "the gateway containers is the container itself — set address: "
+                         "to the node's LAN IP")
+    return address
+
+
+def _remote_dir(host: str, value: str) -> str:
+    """Checkout on the node, relative to the SSH user's home or absolute; rsync --delete target.
+
+    Refused: empty, ``~``, ``..``, the home itself, and an absolute path of one
+    level (``/opt``) or a home directory (``/home/<user>``)."""
+    parts = Path(value).parts
+    shallow = value.startswith("/") and (
+        len(parts) < 3 or (parts[1] == "home" and len(parts) == 3))
+    if (not value.strip() or value.startswith("~") or ".." in parts or shallow
+            or Path(value) in (Path("."), Path("/"))):
+        raise ValueError(f"nodes.yaml: {host}: remote_dir {value!r} must be a dedicated "
+                         "directory (e.g. KloudLLM or /opt/kloudllm)")
+    return value
+
+
 def load(path: Path | str, catalog: dict[str, ModelSpec]) -> Cluster:
     """Read nodes.yaml against the catalogue.
 
@@ -179,14 +207,15 @@ def load(path: Path | str, catalog: dict[str, ModelSpec]) -> Cluster:
         nodes.append(Node(
             id=ids[host],
             host=host,
-            address=str(n.get("address") or host.rpartition("@")[2]),
+            address=_address(host, n),
             instances=instances,
             gpu_class=gpu,
             card_count=card_count,
             card_memory=parse_size(n["card_memory"]) if n.get("card_memory") else 0,
             hold=bool(n.get("hold")),
             gpu_exporter=bool(n.get("gpu_exporter", defaults.get("gpu_exporter", True))),
-            remote_dir=str(n.get("remote_dir") or defaults.get("remote_dir") or DEFAULT_REMOTE_DIR),
+            remote_dir=_remote_dir(host, str(n.get("remote_dir") or defaults.get("remote_dir")
+                                             or DEFAULT_REMOTE_DIR)),
             models_root=str(n.get("models_root") or defaults.get("models_root") or DEFAULT_MODELS_ROOT),
         ))
     return Cluster(nodes=tuple(nodes))

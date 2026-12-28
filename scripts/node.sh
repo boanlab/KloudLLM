@@ -65,21 +65,29 @@ load_catalog() {
   done <<<"$rows"
 }
 
-# Weights complete: every indexed shard, or safetensors beside model_index.json/config.json
+# Present while a download is unfinished; the orchestrator's check skips such a directory
+PARTIAL_MARKER=".kloudllm-downloading"
+
+# Weights present: every shard each index names (top level and diffusers
+# components), else any safetensors, else a .bin-only checkpoint
 weights_complete() {
-  local dest="$1" index="$1/model.safetensors.index.json" shard
-  if [[ -f "$dest/model_index.json" ]]; then
-    compgen -G "$dest/*/*.safetensors" >/dev/null || compgen -G "$dest/*.safetensors" >/dev/null
-    return
-  fi
-  [[ -f "$dest/config.json" ]] || return 1
-  if [[ -f "$index" ]]; then
+  local dest="$1" index shard shards dir
+  [[ -f "$dest/config.json" || -f "$dest/model_index.json" ]] || return 1
+  local indexed=0
+  while IFS= read -r index; do
+    dir="$(dirname "$index")"
+    # a .bin index beside safetensors names files that are not used
+    [[ "$index" == *.bin.index.json ]] && compgen -G "$dir/*.safetensors" >/dev/null && continue
+    indexed=1
+    # an unreadable index (cut short) is incomplete, not empty
+    shards="$(jq -r '.weight_map[]' "$index" 2>/dev/null | sort -u)" && [[ -n "$shards" ]] || return 1
     while IFS= read -r shard; do
-      [[ -s "$dest/$shard" ]] || return 1
-    done < <(jq -r '.weight_map[]' "$index" | sort -u)
-    return 0
-  fi
-  compgen -G "$dest/*.safetensors" >/dev/null || compgen -G "$dest/*/*.safetensors" >/dev/null
+      [[ -s "$dir/$shard" ]] || return 1
+    done <<<"$shards"
+  done < <(find "$dest" -maxdepth 2 -name '*.index.json' -not -path '*/.cache/*')
+  (( indexed )) && return 0
+  compgen -G "$dest/*.safetensors" >/dev/null || compgen -G "$dest/*/*.safetensors" >/dev/null \
+    || compgen -G "$dest/*.bin" >/dev/null
 }
 
 # ───────────────────────── install ─────────────────────────
@@ -144,6 +152,16 @@ cmd_install() {
   fi
   env_set VLLM_BASE_IMAGE "$base"
   [[ -n "$digest" ]] && env_set VLLM_BASE_DIGEST "$digest"
+  # driver new enough for the image's CUDA
+  local cuda_err
+  if ! cuda_err="$(docker run --rm --gpus all --entrypoint python3 "$VLLM_IMAGE_LOCAL" \
+      -c 'import torch; torch.cuda.init(); print(torch.cuda.get_device_name(0))' 2>&1)"; then
+    err "CUDA does not initialise in ${VLLM_IMAGE_LOCAL} — driver older than the image's CUDA?"
+    echo "$cuda_err" | tail -n 3 | sed 's/^/    /'
+    echo "  → driver $(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1); vLLM ${base##*:} needs CUDA 13 (driver R580+)"
+    exit 1
+  fi
+  ok "CUDA initialises in ${VLLM_IMAGE_LOCAL}"
 
   if (( omni )); then
     hdr "3. vllm-omni image (image and speech models)"
@@ -162,7 +180,7 @@ cmd_install() {
       mkdir -p "$VLLM_MODELS_ROOT"
     else
       sudo mkdir -p "$VLLM_MODELS_ROOT"
-      sudo chown "$USER:$USER" "$VLLM_MODELS_ROOT"
+      sudo chown "$(id -u):$(id -g)" "$VLLM_MODELS_ROOT"
     fi
   fi
   ok "directory ready: $VLLM_MODELS_ROOT ($(df -h "$VLLM_MODELS_ROOT" 2>/dev/null | awk 'NR==2 {print $4}' || echo '?') free)"
@@ -183,10 +201,11 @@ pull_one() {
   local id="$1" repo="${CAT_REPO[$1]}" dest="${VLLM_MODELS_ROOT}/${CAT_DIR[$1]}"
   hdr "$id → $repo"
   echo "  dest: $dest"
-  if weights_complete "$dest"; then
+  if [[ ! -f "$dest/$PARTIAL_MARKER" ]] && weights_complete "$dest"; then
     ok "already downloaded ($(du -sh "$dest" | cut -f1)) — delete the directory to re-download"
     return 0
   fi
+  mkdir -p "$dest" && touch "$dest/$PARTIAL_MARKER"
   local excludes=(--exclude "*.msgpack" --exclude "*.h5" --exclude "*.ot" --exclude "*.tflite"
                   --exclude "*.pth" --exclude "*.gguf" --exclude "ggml*" --exclude "coreml/*"
                   --exclude "openvino/*" --exclude "onnx/*")
@@ -197,12 +216,14 @@ pull_one() {
   # hf_xet: Xet-backed repos refuse plain HTTP
   HF_TOKEN="$(env_get HF_TOKEN)" HF_HUB_DOWNLOAD_TIMEOUT=180 \
     uv tool run --from "huggingface_hub[hf_xet]" hf download \
-      "$repo" --local-dir "$dest" --max-workers 4 "${excludes[@]}"
+      "$repo" --local-dir "$dest" --max-workers 4 "${excludes[@]}" \
+    || { err "download failed: $repo — re-run to resume"; return 1; }
   # .bin only where a repo ships nothing else
   if compgen -G "$dest/*.safetensors" >/dev/null; then
-    rm -f "$dest"/*.bin "$dest"/pytorch_model*.bin 2>/dev/null || true
+    rm -f "$dest"/*.bin "$dest"/*.bin.index.json 2>/dev/null || true
   fi
   weights_complete "$dest" || { err "incomplete download: $dest — re-run to resume"; return 1; }
+  rm -f "$dest/$PARTIAL_MARKER"
   ok "received $(du -sh "$dest" | cut -f1)"
 }
 
@@ -226,10 +247,12 @@ cmd_download() {
 cmd_models() {
   load_catalog
   printf "  %-22s %-14s %-44s %s\n" ID RUNNER REPOSITORY HERE
-  local id here
+  local id here d
   for id in "${CAT_IDS[@]}"; do
     here="-"
-    weights_complete "${VLLM_MODELS_ROOT}/${CAT_DIR[$id]}" && here="$(du -sh "${VLLM_MODELS_ROOT}/${CAT_DIR[$id]}" | cut -f1)"
+    d="${VLLM_MODELS_ROOT}/${CAT_DIR[$id]}"
+    if [[ -f "$d/$PARTIAL_MARKER" ]]; then here="partial"
+    elif [[ -f "$d/config.json" || -f "$d/model_index.json" ]]; then here="$(du -sh "$d" | cut -f1)"; fi
     printf "  %-22s %-14s %-44s %s\n" "$id" "${CAT_RUNNER[$id]}" "${CAT_REPO[$id]}" "$here"
   done
 }

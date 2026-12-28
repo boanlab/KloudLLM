@@ -114,6 +114,8 @@ def _run_generator(
     include_all_classes: bool = False,
     dry_run: bool = True,
     store_prompts: str | None = "false",
+    general_extra: str = "",
+    litellm_extra: str = "",
     extra_env: dict[str, str] | None = None,
     env_values: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
@@ -134,7 +136,10 @@ def _run_generator(
     }
     values.update(env_values or {})
     env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
-    config_file.write_text(_base_config(store_prompts))
+    config_file.write_text(
+        _base_config(store_prompts).replace(
+            "litellm_settings:\n", f"{general_extra}litellm_settings:\n{litellm_extra}")
+    )
 
     env = os.environ.copy()
     env.update(
@@ -256,6 +261,136 @@ def test_regeneration_adds_missing_prompt_storage_guard(tmp_path: Path) -> None:
 
     assert generated["general_settings"]["store_prompts_in_spend_logs"] is False
     assert generated["litellm_settings"]["drop_params"] is True
+
+
+@pytest.mark.parametrize("kept", [[], ["/own/route"]])
+def test_regeneration_removes_keyless_video_routes(tmp_path: Path, kept: list[str]) -> None:
+    paths = ["/orvideo/submit/veo/4k/a/4", *kept, "/orvideo/job"]
+    _, config_file = _run_generator(
+        tmp_path,
+        with_vllm=False,
+        with_openrouter=False,
+        dry_run=False,
+        general_extra="  # Video: /orvideo/submit/<model>\n  pass_through_endpoints:\n"
+        + "".join(f'    - {{ path: "{p}", target: "https://example.com" }}\n' for p in paths),
+    )
+    text = config_file.read_text()
+    general = yaml.safe_load(text)["general_settings"]
+
+    assert "orvideo" not in text
+    assert [e["path"] for e in general.get("pass_through_endpoints", [])] == kept
+    assert ("pass_through_endpoints" in general) is bool(kept)
+
+
+def test_regeneration_removes_block_style_video_routes(tmp_path: Path) -> None:
+    _, config_file = _run_generator(
+        tmp_path,
+        with_vllm=False,
+        with_openrouter=False,
+        dry_run=False,
+        general_extra="  pass_through_endpoints:\n"
+        "    - path: /orvideo/submit/veo\n"
+        "      target: https://example.com\n"
+        "      headers:\n"
+        "        Authorization: x\n"
+        "    - path: /own/route\n"
+        "      target: https://example.com\n",
+    )
+    text = config_file.read_text()
+
+    assert "orvideo" not in text
+    assert [e["path"] for e in yaml.safe_load(text)["general_settings"]["pass_through_endpoints"]] == [
+        "/own/route"]
+
+
+def test_regeneration_keeps_a_list_at_the_key_indent(tmp_path: Path) -> None:
+    _, config_file = _run_generator(
+        tmp_path,
+        with_vllm=False,
+        with_openrouter=False,
+        dry_run=False,
+        general_extra="  pass_through_endpoints:\n"
+        '  - { path: "/orvideo/job", target: "https://example.com" }\n'
+        '  - { path: "/own/route", target: "https://example.com" }\n',
+    )
+    text = config_file.read_text()
+    general = yaml.safe_load(text)["general_settings"]
+
+    assert "orvideo" not in text
+    assert [e["path"] for e in general["pass_through_endpoints"]] == ["/own/route"]
+    assert general["master_key"] == "os.environ/LITELLM_MASTER_KEY"
+
+
+@pytest.mark.parametrize("rpm, tpm, expected", [
+    (500, 1000000, (5000, 10000000)),   # the earlier defaults move up
+    (800, 1000000, (800, 10000000)),    # an operator's own value stays
+])
+def test_regeneration_raises_the_earlier_default_key_ceilings(
+    tmp_path: Path, rpm: int, tpm: int, expected: tuple[int, int],
+) -> None:
+    _, config_file = _run_generator(
+        tmp_path, with_vllm=False, with_openrouter=False, dry_run=False,
+        litellm_extra=f"  upperbound_key_generate_params:\n    max_budget: 9999\n"
+        f"    tpm_limit: {tpm}\n    rpm_limit: {rpm}\n",
+    )
+    ub = yaml.safe_load(config_file.read_text())["litellm_settings"]["upperbound_key_generate_params"]
+
+    assert (ub["rpm_limit"], ub["tpm_limit"]) == expected
+    assert ub["max_budget"] == 9999
+
+
+@pytest.mark.parametrize("extra, mode", [
+    ("", 0o644),
+    ('  pass_through_endpoints:\n    - path: /x\n      target: https://example.com\n'
+     '      headers:\n        Authorization: "Bearer os.environ/X_KEY"\n', 0o644),
+    ("  database_url: postgres://u:secret@db/x\n", 0o600),
+    ('  pass_through_endpoints:\n    - { path: /x, target: "https://e.com", '
+     'headers: { Authorization: "Bearer sk-live" } }\n', 0o600),
+    ("  redis_password: hunter2\n", 0o600),
+])
+def test_the_config_is_world_readable_only_without_literal_secrets(
+    tmp_path: Path, extra: str, mode: int,
+) -> None:
+    result, config_file = _run_generator(
+        tmp_path, with_vllm=False, with_openrouter=False, dry_run=False, general_extra=extra,
+    )
+    assert config_file.stat().st_mode & 0o777 == mode
+    assert ("literal secret" in result.stderr + result.stdout) is (mode == 0o600)
+
+
+def test_a_full_generated_config_is_world_readable(tmp_path: Path) -> None:
+    _, config_file = _run_generator(
+        tmp_path, with_vllm=True, with_openrouter=True, include_all_classes=True, dry_run=False,
+    )
+    assert config_file.stat().st_mode & 0o777 == 0o644
+
+
+GUARD = "callbacks.request_guard.guard_instance"
+THINKING = "callbacks.local_thinking.thinking_instance"
+GATE = "callbacks.concurrency_gate.gate_instance"
+
+
+@pytest.mark.parametrize("existing, expected", [
+    ("", [GUARD, THINKING]),
+    (f'  callbacks:\n    # gate\n    - "{GATE}"\n', [GUARD, THINKING, GATE]),
+    (f'  callbacks: ["{GATE}"]\n', [GUARD, THINKING, GATE]),
+    (f'  callbacks:\n    - "{GUARD}"\n    - "{GATE}"\n', [GUARD, THINKING, GATE]),
+    (f'  callbacks:\n    - "{GUARD}"\n    - "{THINKING}"\n    - "{GATE}"\n', [GUARD, THINKING, GATE]),
+    (f'  callbacks:\n    # - "{GUARD}"\n    - "{GATE}"\n', [GUARD, THINKING, GATE]),
+    (f'  callbacks:\n  - "{GATE}"\n', [GUARD, THINKING, GATE]),
+    ("  callbacks: null\n", [GUARD, THINKING]),
+    ("  callbacks: ~\n", [GUARD, THINKING]),
+])
+def test_regeneration_adds_the_request_callbacks_an_older_config_lacks(
+    tmp_path: Path, existing: str, expected: list[str],
+) -> None:
+    _, config_file = _run_generator(
+        tmp_path, with_vllm=False, with_openrouter=False, dry_run=False, litellm_extra=existing,
+    )
+    settings = yaml.safe_load(config_file.read_text())["litellm_settings"]
+
+    assert settings["callbacks"] == expected
+    assert settings["drop_params"] is True
 
 
 def test_config_example_disables_prompt_and_response_storage() -> None:

@@ -12,6 +12,7 @@ RUN pip install -r /app/requirements.txt
 
 COPY app.py targets.py /app/
 
+USER 65534
 EXPOSE 9200
 
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "9200"]

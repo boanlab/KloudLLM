@@ -158,6 +158,9 @@ step_apply_configs() {
 
 step_compose_up() {
   hdr "3. Starting the stack"
+  # created as this user before Docker creates ./data as root for postgres
+  mkdir -p "$DATA_DIR" 2>/dev/null \
+    || warn "${DATA_DIR} not writable — manage.sh cannot keep its key ledger (sudo install -d -m 700 -o \"\$(id -u)\" -g \"\$(id -g)\" ${DATA_DIR})"
   if (( BUILD_LOCAL )); then
     info "--build: images come from this working tree, not from the registry"
     docker compose up -d --build
@@ -252,23 +255,26 @@ run_on_nodes() {  # $1=per-node args mode (fixed|models)  rest=node.sh args
     n=$((n+1))
     hdr "[${id}] ${host}: node.sh ${args[*]}"
     if is_local_host "$host"; then
-      "${SCRIPT_DIR}/node.sh" "${args[@]}" || { warn "failed: ${id}"; fail=$((fail+1)); }
+      VLLM_MODELS_ROOT="$root" "${SCRIPT_DIR}/node.sh" "${args[@]}" || { warn "failed: ${id}"; fail=$((fail+1)); }
       continue
     fi
     if ! rsync_push "$host" "$dir"; then warn "rsync failed: ${host}"; fail=$((fail+1)); continue; fi
     rsync_push_env_if_absent "$host" "$dir" "$root" || warn "${host}: could not seed .env"
     local q="" a
     for a in "${args[@]}"; do q+=" $(printf '%q' "$a")"; done
-    ssh_run "$host" "$dir" "./scripts/node.sh${q}" || { warn "failed: ${id}"; fail=$((fail+1)); }
+    # models_root from nodes.yaml, the same root compose mounts
+    ssh_run "$host" "$dir" "VLLM_MODELS_ROOT=$(printf '%q' "$root") ./scripts/node.sh${q}" \
+      || { warn "failed: ${id}"; fail=$((fail+1)); }
   done <<<"$rows"
   echo
   ok "$((n-fail))/${n} nodes succeeded, ${fail} failed"
   (( fail == 0 ))
 }
 
-# After node changes: endpoints, LiteLLM config, restart
+# After node changes: endpoints, LiteLLM config, restart. apply already waited
+# for health, so a failed node's servers are not waited on for long
 refresh_litellm() {
-  step_wait_vllm
+  KLOUDLLM_VLLM_WAIT_TIMEOUT="${KLOUDLLM_VLLM_WAIT_TIMEOUT:-120}" step_wait_vllm
   step_gen_configs
   step_apply_configs
 }
@@ -300,8 +306,13 @@ role_nodes() {
     check|render|endpoints|list|catalog) kloudllm_py "$cmd" "$@" ;;
     apply)
       [[ "${YES:-0}" == 1 ]] && set -- "$@" -y
-      kloudllm_py apply "$@" || return $?
-      refresh_litellm ;;
+      # 3: applied with some node failed; the rest still go into LiteLLM
+      local rc=0
+      kloudllm_py apply "$@" || rc=$?
+      (( rc == 0 || rc == 3 )) || return "$rc"
+      refresh_litellm || return $?
+      (( rc == 0 )) || warn "some nodes failed — see above; LiteLLM was refreshed for the rest"
+      return "$rc" ;;
     ""|-h|--help) usage ;;
     *) err "unknown nodes command: $cmd"; return 2 ;;
   esac

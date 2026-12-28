@@ -10,7 +10,7 @@ from typing import Optional
 
 import yaml
 
-from kloudllm.fit import NodeFit, Row
+from kloudllm.fit import NodeFit, Row, launch_args
 from kloudllm.nodes import CONTAINER_PREFIX, NODE_PROJECT, Node
 
 VLLM_IMAGE = "${VLLM_IMAGE:-kloudllm-vllm:local}"
@@ -25,14 +25,15 @@ def _literal(value: str) -> str:
     return str(value).replace("$", "$$")
 
 
-def _command(node: Node, row: Row) -> list[str]:
+def _command(row: Row, gpu_class: str) -> list[str]:
     inst, spec = row.instance, row.instance.model
-    own = [*spec.args, *spec.class_args(node.gpu_class), *inst.args]
+    own = launch_args(spec, inst, gpu_class)
     if spec.is_omni:
         base = ["serve", "/model", "--omni", "--host", "0.0.0.0", "--port", str(CONTAINER_PORT),
                 "--served-model-name", spec.served_name]
         return base + [_literal(a) for a in own]
-    base = ["--model", "/model", "--served-model-name", spec.served_name,
+    # image entrypoint is `vllm serve`; the model is its positional argument
+    base = ["/model", "--served-model-name", spec.served_name,
             "--host", "0.0.0.0", "--port", str(CONTAINER_PORT)]
     if spec.is_pooling:
         base += ["--runner", "pooling"]
@@ -42,7 +43,7 @@ def _command(node: Node, row: Row) -> list[str]:
     return base + [_literal(a) for a in own]
 
 
-def _service(node: Node, row: Row, *, prefix: str, port_offset: int) -> dict:
+def _service(node: Node, row: Row, *, gpu_class: str, prefix: str, port_offset: int) -> dict:
     inst, spec = row.instance, row.instance.model
     devices = ",".join(str(c) for c in inst.cards) if inst.cards else "all"
     reservation: dict = {"driver": "nvidia", "capabilities": ["gpu"]}
@@ -63,7 +64,7 @@ def _service(node: Node, row: Row, *, prefix: str, port_offset: int) -> dict:
         "restart": "unless-stopped",
         "ipc": "host",
         "logging": _LOGGING,
-        "command": _command(node, row),
+        "command": _command(row, gpu_class),
         "volumes": [f"{node.models_root}/{spec.dir}:/model:ro"],
         "ports": [f"{inst.port + port_offset}:{CONTAINER_PORT}"],
         "environment": env,
@@ -85,12 +86,15 @@ def render(fit: NodeFit, *, project: str = NODE_PROJECT, prefix: str = CONTAINER
            port_offset: int = 0, only: Optional[set[str]] = None) -> str:
     """Compose YAML for the node's instances (``only``: those names)."""
     services = {}
+    # the class the check sized with: probed, else declared in nodes.yaml
+    gpu_class = fit.capacity.gpu_class if fit.capacity else fit.node.gpu_class
     for row in fit.rows:
         if only is not None and row.instance.name not in only:
             continue
         if not row.instance.model.is_omni and (row.gpu_util is None or not row.max_len):
             raise ValueError(f"{row.instance.name}: no gpu_util or max_len — the check did not size it")
-        services[row.instance.name] = _service(fit.node, row, prefix=prefix, port_offset=port_offset)
+        services[row.instance.name] = _service(fit.node, row, gpu_class=gpu_class,
+                                               prefix=prefix, port_offset=port_offset)
     header = (f"# Rendered by `python3 -m kloudllm` for node {fit.node.id} ({fit.node.host}) "
               "from nodes.yaml and models.yaml.\n# Do not edit: the next apply rewrites it.\n")
     return header + yaml.safe_dump({"name": project, "services": services},

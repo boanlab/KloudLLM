@@ -49,7 +49,7 @@ def _probe_node(host: str, remote_path: str, timeout: int = 5) -> Optional[dict]
     """``ssh <host> cat <remote_path>`` as JSON; None on any error."""
     try:
         result = subprocess.run(
-            ["ssh", "-o", "StrictHostKeyChecking=no",
+            ["ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes",
              "-o", f"ConnectTimeout={timeout}",
              host, "cat", remote_path],
             capture_output=True, text=True, timeout=timeout + 5,
@@ -272,7 +272,7 @@ def measure_weight_bytes(host: str, path: str) -> Optional[int]:
     """Measured weight size on the node; None on failure."""
     try:
         r = subprocess.run(
-            ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=6",
+            ["ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
              "-o", "LogLevel=ERROR", host, _WEIGHT_BYTES % {"path": path}],
             capture_output=True, text=True, timeout=30,
         )

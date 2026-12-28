@@ -97,3 +97,20 @@ def test_picture_models_from_nodes_yaml_are_targets_too():
     (image,) = [t for t in found if t.kind == "image"]
     assert image.model == "local/qwen-image-edit-2511"
     assert image.url == "http://172.29.52.7:8093"
+
+
+def test_a_node_label_carries_no_address():
+    import pytest
+    app = pytest.importorskip("app")
+    assert app.node_label("10.40.0.253") == "node-253"
+    assert app.node_label("fd00::12") == "node-12"
+    assert app.node_label("[fd00::12]") == "node-12"
+    assert app.node_label("gpu-9.lab.internal") == "gpu-9"
+
+
+def test_nodes_sharing_a_short_label_are_told_apart_without_the_address():
+    import pytest
+    app = pytest.importorskip("app")
+    nodes = ["10.0.0.11", "10.0.1.11", "10.0.0.12"]
+    assert [app.unique_label(a, nodes) for a in nodes] == ["node-11-a", "node-11-b", "node-12"]
+    assert app.node_label("::ffff:10.0.0.11") == "node-11"

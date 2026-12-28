@@ -97,6 +97,14 @@ def test_the_catalog_rereads_a_changed_file(tmp_path: Path) -> None:
     assert Catalog(tmp_path / "missing.yaml").models() == []
 
 
+def test_an_unreadable_config_is_read_once_it_appears(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    cat = Catalog(path)
+    assert cat.models() == []
+    path.write_text(yaml.safe_dump(CONFIG))
+    assert len(cat.models()) == 7
+
+
 VLLM = lambda running, waiting, kv=0.1: (  # noqa: E731
     f'vllm:num_requests_running{{model_name="m"}} {running}\n'
     f'vllm:num_requests_waiting{{model_name="m"}} {waiting}\nvllm:kv_cache_usage_perc{{model_name="m"}} {kv}\n'

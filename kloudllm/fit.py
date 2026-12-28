@@ -16,6 +16,11 @@ from kloudllm.nodes import Instance, Node
 from kloudllm.types import GB, NodeSpec, default_reserve_bytes
 
 
+def launch_args(spec: ModelSpec, inst: Instance, gpu_class: str) -> list[str]:
+    """The model's own vLLM args, as launched: catalogue, card class, then instance."""
+    return [*spec.args, *spec.class_args(gpu_class), *inst.args]
+
+
 @dataclass(frozen=True)
 class Capacity:
     gpu_class: str
@@ -65,6 +70,11 @@ class NodeFit:
     def ok(self) -> bool:
         return not self.problems and not any(r.problems for r in self.rows)
 
+    @property
+    def unreachable(self) -> bool:
+        """No SSH connection at all (not a probe that failed on the node)."""
+        return self.capacity is None and any(inventory.UNREACHABLE in p for p in self.problems)
+
     def gpu_utils(self) -> dict[str, float]:
         """--gpu-memory-utilization by instance name."""
         return {r.instance.name: r.gpu_util for r in self.rows if r.gpu_util is not None}
@@ -90,8 +100,12 @@ def probed_capacity(node: Node) -> tuple[Optional[Capacity], str]:
             "memory held outside this project: "
             + ", ".join(f"card {i} {f / GB:.1f} GiB" for i, f in enumerate(foreign) if f),
         )
+    # a card the probe could not name keeps the class nodes.yaml declares
+    gpu_class = spec.gpu_class
+    if gpu_class in ("", "unknown", inventory.UNSUPPORTED_GPU_CLASS) and node.gpu_class:
+        gpu_class = node.gpu_class
     return Capacity(
-        gpu_class=spec.gpu_class, arch=spec.arch, card_count=count, card_total=total,
+        gpu_class=gpu_class, arch=spec.arch, card_count=count, card_total=total,
         card_budget=budget, checkpoints=spec.checkpoints,
         running=probe.running_containers, source="probed", notes=notes,
     ), ""
@@ -162,7 +176,7 @@ def evaluate(node: Node, capacity: Capacity, bound: dict[str, ModelSpec],
             row.problems.append(f"needs cards {list(cards)}; the node has {capacity.card_count}")
             continue
         if capacity.checkpoints is not None and spec.dir not in capacity.checkpoints:
-            row.problems.append(f"weights missing: {node.models_root}/{spec.dir} "
+            row.problems.append(f"weights missing or incomplete: {node.models_root}/{spec.dir} "
                                 f"(scripts/node.sh download {spec.id})")
         if not inst.cards and capacity.card_count > 1:
             row.notes.append(f"no `cards`: takes card{'s' if len(cards) > 1 else ''} "
@@ -175,7 +189,8 @@ def evaluate(node: Node, capacity: Capacity, bound: dict[str, ModelSpec],
         row.sessions = inst.concurrent_sessions or spec.concurrent_sessions
         row.need = sizing.per_card_need(
             spec, max_len=row.max_len, sessions=row.sessions,
-            tp=inst.tensor_parallel, card_bytes=capacity.card_total)
+            tp=inst.tensor_parallel, card_bytes=capacity.card_total,
+            args=launch_args(spec, inst, capacity.gpu_class))
         if spec.is_omni:
             row.charge = row.need
         else:

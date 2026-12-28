@@ -195,12 +195,12 @@ declare -A MODEL_IMAGE_IN_PM=(
   [google/gemini-3-pro-image]=2.00
 )
 
-# Multi-arch vLLM base image; node.sh install pins its digest
-VLLM_IMAGE_LATEST="vllm/vllm-openai:latest"
+# Multi-arch vLLM base image (tested release); node.sh install pins its digest
+VLLM_IMAGE_DEFAULT="vllm/vllm-openai:v0.36.0"
 
 vllm_default_image() {
   case "$(detect_arch)" in
-    arm64|amd64) echo "$VLLM_IMAGE_LATEST" ;;
+    arm64|amd64) echo "$VLLM_IMAGE_DEFAULT" ;;
     *)           echo "" ;;
   esac
 }
@@ -308,7 +308,7 @@ or_catalogue() {
     local key tmp; key="$(env_get OPENROUTER_API_KEY)"
     tmp="$(mktemp -t or-catalogue.XXXXXX)" || return 1
     if ! curl -sf --max-time 20 https://openrouter.ai/api/v1/models \
-              -H "Authorization: Bearer ${key}" -o "$tmp" 2>/dev/null; then
+              -H @<(printf 'Authorization: Bearer %s\n' "$key") -o "$tmp" 2>/dev/null; then
       rm -f "$tmp"; return 1
     fi
     __OR_CATALOGUE_CACHE="$tmp"
@@ -609,7 +609,7 @@ or_price_drift() {
   command -v jq &>/dev/null || { echo "jq is required" >&2; return 0; }
   local key; key="$(env_get OPENROUTER_API_KEY)"
   local live; live="$(curl -sf --max-time 20 https://openrouter.ai/api/v1/models \
-                       -H "Authorization: Bearer ${key}" 2>/dev/null)" || {
+                       -H @<(printf 'Authorization: Bearer %s\n' "$key") 2>/dev/null)" || {
     echo "could not reach the OpenRouter catalogue" >&2; return 0; }
 
   local drift=0 slug m prov declared_in declared_out actual
@@ -658,7 +658,7 @@ or_price_drift() {
   # Image-only models appear only in the image listing
   local id declared actual_out actual_in images
   images="$(curl -sf --max-time 20 'https://openrouter.ai/api/v1/models?output_modalities=image' \
-             -H "Authorization: Bearer ${key}" 2>/dev/null)" || images='{"data":[]}'
+             -H @<(printf 'Authorization: Bearer %s\n' "$key") 2>/dev/null)" || images='{"data":[]}'
   for id in "${OR_IMAGE_MODELS[@]}"; do
     declared="${MODEL_IMAGE_OUT_COST[$id]:-}"
     actual_out="$(jq -r --arg s "$id" '.data[] | select(.id == $s) | .pricing.image_output // empty' \
@@ -922,6 +922,10 @@ litellm_chat_models_csv() {
       done
     done
   fi
+  # free OpenRouter models, as the generator registers them from the live catalogue
+  if has_openrouter; then
+    while IFS= read -r m; do [[ -n "$m" ]] && out+=("$m"); done < <(or_free_models)
+  fi
   # local/<id> where served; OpenRouter twin with a key
   for m in "${CATALOG_IDS[@]}"; do
     [[ "${CATALOG_API[$m]}" == chat ]] || continue
@@ -966,10 +970,12 @@ DATA_DIR="${KLOUDLLM_LEDGER_DIR:-${__PROJECT_DIR}/data/ledger}"
 
 __litellm_call() {
   local method="$1" endpoint="$2" payload="${3:-}"
-  local args=(-s -w "\n%{http_code}" -X "$method" "${LITELLM_URL}${endpoint}"
-              -H "Authorization: Bearer ${LITELLM_MASTER_KEY}")
-  [[ -n "$payload" ]] && args+=(-H "Content-Type: application/json" -d "$payload")
-  local resp; resp=$(curl "${args[@]}")
+  # key and body through file descriptors, never argv; the process
+  # substitution must sit on curl's own command line to stay open
+  local args=(-s -w "\n%{http_code}" -X "$method" "${LITELLM_URL}${endpoint}")
+  [[ -n "$payload" ]] && args+=(-H "Content-Type: application/json" --data-binary @-)
+  local resp
+  resp=$(curl "${args[@]}" -H @<(printf 'Authorization: Bearer %s\n' "$LITELLM_MASTER_KEY") <<<"$payload")
   local code; code=$(echo "$resp" | tail -1)
   local body; body=$(echo "$resp" | sed '$d')
   if (( code < 200 || code >= 300 )); then
@@ -982,7 +988,6 @@ litellm_post() { __litellm_call POST "$1" "$2"; }
 litellm_get()  { __litellm_call GET  "$1"; }
 
 team_id_by_alias() {
-  mkdir -p "$DATA_DIR"
   local alias="$1" cache="${DATA_DIR}/teams.json" id
   if [[ -f "$cache" ]]; then
     id=$(jq -r --arg a "$alias" '.[] | select(.team_alias == $a) | .team_id' "$cache" 2>/dev/null || true)
@@ -1018,6 +1023,15 @@ is_local_host() {
 # Repo to a node ($1 host, $2 dir), minus runtime data, secrets and node-owned files
 rsync_push() {
   local host="$1" dir="$2"
+  # --delete empties the target of anything not in the repo: only an absent
+  # directory, an earlier KloudLLM checkout, or one holding only the files apply
+  # and check write there (.env, compose files) is taken
+  if ! ssh -n -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 "$host" \
+      "d=$(printf '%q' "$dir"); [ ! -e \"\$d\" ] || [ -f \"\$d/scripts/node.sh\" ] \
+       || [ -z \"\$(ls -A \"\$d\" | grep -vxE '\\.env(\\.tmp)?|compose\\.(node|check)\\.yml')\" ]"; then
+    err "${host}:${dir} holds other files — not a KloudLLM checkout; set remote_dir to a dedicated directory"
+    return 1
+  fi
   echo "  → rsync to ${host}:${dir}/"
   rsync -az --delete \
     --exclude='.git/' \
@@ -1057,6 +1071,7 @@ rsync_push_env_if_absent() {
 # Run in the node's copy ($2); -n keeps the caller's stdin
 ssh_run() {
   local host="$1" dir="$2"; shift 2
-  ssh -n -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 "$host" \
+  ssh -n -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 \
+    -o ServerAliveInterval=30 "$host" \
     "set -e; cd '${dir}' && $*"
 }

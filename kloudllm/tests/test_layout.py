@@ -62,7 +62,7 @@ def test_ports_are_unique_across_the_catalogue():
 
 def test_args_follow_the_card_class():
     flash = CATALOG["qwen3.8-flash"]
-    assert any("checkpoint_mapped" in a for a in flash.class_args("gb10"))
+    assert any("disk_offload" in a for a in flash.class_args("gb10"))
     assert flash.class_args("pro6000") == flash.class_args("default")
     assert not flash.serves_class("rtx5090")
     assert flash.serves_class("")
@@ -105,6 +105,13 @@ def test_a_second_instance_needs_its_own_port(tmp_path):
     ("cards: 1\n                models: [{id: bge-m3, cards: [1]}]", "needs cards"),
     ("models: [{id: bge-m3, cards: [0], tensor_parallel: 2}]", "cards for tensor_parallel"),
     ("models: [{id: bge-m3, gpu_util: 1.5}]", "gpu_util"),
+    ("address: 127.0.0.1\n                models: [bge-m3]", "loopback"),
+    ("address: localhost\n                models: [bge-m3]", "loopback"),
+    ("remote_dir: .\n                models: [bge-m3]", "remote_dir"),
+    ("remote_dir: ~/x\n                models: [bge-m3]", "remote_dir"),
+    ("remote_dir: /\n                models: [bge-m3]", "remote_dir"),
+    ("remote_dir: /opt\n                models: [bge-m3]", "remote_dir"),
+    ("remote_dir: /home/ubuntu\n                models: [bge-m3]", "remote_dir"),
 ])
 def test_mistakes_in_nodes_yaml_are_refused(tmp_path, body, message):
     with pytest.raises(ValueError, match=message):
@@ -246,6 +253,7 @@ def test_the_rendered_compose_file_runs_each_instance_on_its_cards(tmp_path):
     assert chat["environment"]["SOME_FLAG"] == "a$$b"
     assert chat["deploy"]["resources"]["reservations"]["devices"][0]["device_ids"] == ["1"]
     cmd = chat["command"]
+    assert "entrypoint" not in chat and cmd[0] == "/model" and "--model" not in cmd
     assert cmd[cmd.index("--served-model-name") + 1] == "local/qwen3.8-27b"
     assert cmd[cmd.index("--max-model-len") + 1] == "65536"
     assert cmd[cmd.index("--gpu-memory-utilization") + 1] == "0.60"
@@ -309,3 +317,92 @@ def test_write_env_replaces_only_its_own_keys(tmp_path, monkeypatch):
         "NODE_IMAGE_ENDPOINTS=",
         "NODE_HOSTS=10.0.0.1",
     ]
+
+
+def test_kv_dtype_follows_the_model_args():
+    assert sizing.kv_dtype(CATALOG["qwen3.8-27b"]) is Dtype.FP8
+    assert sizing.kv_dtype(CATALOG["whisper-large-v3"]) is Dtype.BF16
+    # the launch args as a whole: the last --kv-cache-dtype wins, as in vLLM
+    spec = CATALOG["qwen3.8-27b"]
+    assert sizing.kv_dtype(spec, [*spec.args, "--kv-cache-dtype", "auto"]) is Dtype.BF16
+    assert sizing.kv_dtype(spec, ["--kv-cache-dtype=auto", "--kv-cache-dtype=fp8_e4m3"]) is Dtype.FP8
+
+
+def test_only_a_failed_ssh_connection_counts_as_unreachable():
+    node = nodes.load(ROOT / "nodes.example.yaml", CATALOG).nodes[0]
+    dead = fit.NodeFit(node=node, capacity=None, problems=["no answer: unreachable over SSH; timed out"])
+    broken = fit.NodeFit(node=node, capacity=None, problems=["no answer: docker ps failed"])
+    assert dead.unreachable and not broken.unreachable
+
+
+def test_a_node_that_was_not_read_is_never_applied(monkeypatch):
+    from kloudllm import remote
+    node = nodes.load(ROOT / "nodes.example.yaml", CATALOG).nodes[0]
+    monkeypatch.setattr(remote, "ssh", lambda *a, **k: pytest.fail("ssh must not run"))
+    result = remote.apply(fit.NodeFit(node=node, capacity=None, problems=["no answer: docker ps failed"]),
+                          api_key="k", wait=0, log=lambda *_: None)
+    assert not result.ok
+
+
+def test_the_launch_args_follow_the_class_the_check_used(tmp_path):
+    import dataclasses
+    node = _nodes(tmp_path, """
+        nodes:
+          - host: a@spark
+            gpu: gb10
+            card_memory: 120GiB
+            models: [qwen3.8-flash]
+        """).nodes[0]
+    checked = _fit(node, **{"qwen3.8-flash": 30 * GB})
+    # nodes.yaml without `gpu:`: the probed class still decides the args
+    checked.node = dataclasses.replace(node, gpu_class="")
+    command = yaml.safe_load(compose.render(checked))["services"]["qwen3.8-flash"]["command"]
+    assert '{"disk_offload": true}' in command
+
+
+def test_a_live_check_elsewhere_takes_the_target_card_class(tmp_path, monkeypatch):
+    from kloudllm import remote
+    cluster = _nodes(tmp_path, """
+        nodes:
+          - host: a@spark
+            gpu: gb10
+            card_memory: 120GiB
+            models: [qwen3.8-flash]
+          - host: a@pro
+            gpu: pro6000
+            card_memory: 96GiB
+            models: []
+        """)
+    source, target = cluster.nodes
+    written = []
+
+    def ssh(host, cmd, stdin=None, timeout=None):
+        if "cat >" in cmd:
+            written.append(stdin)
+            return 1, "stop here"
+        return 0, ""
+    monkeypatch.setattr(remote, "ssh", ssh)
+    remote.live_check(_fit(source, **{"qwen3.8-flash": 30 * GB}), target, api_key="k",
+                      timeout=1, requests=False, keep=False, log=lambda *_: None)
+    command = yaml.safe_load(written[0])["services"]["qwen3.8-flash"]["command"]
+    assert '{"disk_offload": true}' not in command and "{}" in command
+
+
+@pytest.mark.parametrize("probed, declared, expected", [
+    ("unknown", "gb10", "gb10"),
+    ("unsupported", "gb10", "gb10"),
+    ("pro6000", "gb10", "pro6000"),
+    ("unknown", "", "unknown"),
+])
+def test_a_card_the_probe_cannot_name_keeps_the_declared_class(tmp_path, monkeypatch, probed, declared,
+                                                                 expected):
+    import dataclasses
+
+    from kloudllm import inventory
+    from kloudllm.types import NodeSpec
+    node = dataclasses.replace(nodes.load(ROOT / "nodes.example.yaml", CATALOG).nodes[0], gpu_class=declared)
+    spec = NodeSpec(node_id=node.id, hostname=node.host, gpu_class=probed, total_vram_bytes=96 * GB)
+    monkeypatch.setattr(inventory, "probe_node",
+                        lambda *a, **k: inventory.NodeProbe(spec=spec, alive=True))
+    capacity, _ = fit.probed_capacity(node)
+    assert capacity.gpu_class == expected
