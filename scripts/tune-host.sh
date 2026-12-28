@@ -14,7 +14,7 @@ CHECK_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --check)    CHECK_ONLY=1 ;;
-    -h|--help)  grep -E '^# ' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)  sed -n '2,/^set -/{/^set -/d;s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
     *)          err "Unknown: $arg"; exit 2 ;;
   esac
 done

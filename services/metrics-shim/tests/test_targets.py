@@ -125,3 +125,21 @@ def test_nodes_sharing_a_short_label_are_told_apart_without_the_address():
     nodes = ["10.0.0.11", "10.0.1.11", "10.0.0.12"]
     assert [app.unique_label(a, nodes) for a in nodes] == ["node-11-a", "node-11-b", "node-12"]
     assert app.node_label("::ffff:10.0.0.11") == "node-11"
+
+
+def test_one_hanging_node_does_not_hold_up_the_target_list(monkeypatch):
+    import asyncio
+    import time as clock
+
+    monkeypatch.setenv("NODE_HOSTS", "10.40.0.1,10.40.0.2,10.40.0.3")
+    app = _shim_app()
+    monkeypatch.setattr(app, "HOSTNAME_TIMEOUT_SEC", 0.2)
+
+    async def hang(client, url):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(app, "_get", hang)
+    started = clock.monotonic()
+    rows = asyncio.run(app.targets())["targets"]
+    assert clock.monotonic() - started < 4.0  # concurrent and bounded, not 3 x 5 s
+    assert {r["node"] for r in rows} == {"node-1", "node-2", "node-3"}

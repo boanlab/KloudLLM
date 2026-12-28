@@ -61,6 +61,8 @@ def parse_size(value: Any) -> int:
 def check_gpu_util(where: str, value: Any) -> Optional[float]:
     if value is None:
         return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"{where}: gpu_util must be a number (a map by card class only in models.yaml)")
     util = float(value)
     if not MIN_GPU_UTIL <= util <= MAX_GPU_UTIL:
         raise ValueError(f"{where}: gpu_util must be within {MIN_GPU_UTIL}-{MAX_GPU_UTIL}, not {util}")
@@ -82,6 +84,8 @@ class ModelSpec:
     max_len: int = 0
     #: Default --gpu-memory-utilization; None is sized
     gpu_util: Optional[float] = None
+    #: By card class ("default" for the rest), over ``gpu_util``
+    gpu_util_by_class: dict[str, float] = field(default_factory=dict)
     tensor_parallel: int = 1
     concurrent_sessions: int = DEFAULT_CONCURRENT_SESSIONS
     weight_override: Optional[int] = None
@@ -126,6 +130,11 @@ class ModelSpec:
     def runs_on(self, arch: str) -> bool:
         return not self.arches or not arch or arch in self.arches
 
+    def util_for(self, gpu_class: str) -> Optional[float]:
+        """Declared --gpu-memory-utilization on ``gpu_class``; None is sized."""
+        by_class = self.gpu_util_by_class
+        return by_class.get(gpu_class, by_class.get("default", self.gpu_util))
+
     def class_args(self, gpu_class: str) -> tuple[str, ...]:
         if not self.args_by_class:
             return ()
@@ -168,6 +177,13 @@ def _spec_from_entry(entry: dict) -> ModelSpec:
         if cls != "default" and cls not in GPU_CLASSES:
             raise ValueError(f"{model_id}: args_by_class names an unknown class {cls!r}")
         by_class[str(cls)] = _strings(f"{model_id}.args_by_class.{cls}", flags)
+    util, util_by_class = entry.get("gpu_util"), {}
+    if isinstance(util, dict):
+        for cls, value in util.items():
+            if cls != "default" and cls not in GPU_CLASSES:
+                raise ValueError(f"{model_id}: gpu_util names an unknown class {cls!r}")
+            util_by_class[str(cls)] = check_gpu_util(f"{model_id}.gpu_util.{cls}", value)
+        util = None
     max_inflight = int(entry.get("max_inflight") or DEFAULT_MAX_INFLIGHT)
     if max_inflight <= 0:
         raise ValueError(f"{model_id}: max_inflight must be above zero")
@@ -181,7 +197,8 @@ def _spec_from_entry(entry: dict) -> ModelSpec:
         api=api,
         edits=bool(entry.get("edits")),
         max_len=int(entry.get("max_len") or 0),
-        gpu_util=check_gpu_util(model_id, entry.get("gpu_util")),
+        gpu_util=check_gpu_util(model_id, util),
+        gpu_util_by_class=util_by_class,
         tensor_parallel=max(1, int(entry.get("tensor_parallel") or 1)),
         concurrent_sessions=1 if runner in ("image", "speech") else int(
             entry.get("concurrent_sessions") or DEFAULT_CONCURRENT_SESSIONS),

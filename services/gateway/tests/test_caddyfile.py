@@ -79,7 +79,8 @@ def test_compose_gives_metrics_shim_only_the_endpoint_settings():
 
 def test_compose_gives_the_portal_no_secret():
     portal = yaml.safe_load(COMPOSE)["services"]["portal"]
-    assert set(portal["environment"]) <= {"PORTAL_PUBLIC_URL", "PORTAL_KEY_CONTACT", "PORTAL_TITLE"}
+    assert set(portal["environment"]) <= {"PORTAL_PUBLIC_URL", "PORTAL_KEY_CONTACT", "PORTAL_TITLE",
+                                          "CONCURRENCY_GATE_CAPS"}  # caps, not a secret
     assert all(v.endswith(":ro") for v in portal["volumes"])
     assert "litellm-data" not in portal["networks"]
 
@@ -92,3 +93,9 @@ def test_internal_litellm_routes_are_refused_inside_the_litellm_block():
     matcher = _block(CADDYFILE, "@litellm_internal {")
     assert "/litellm/health " in matcher and "/litellm/debug/*" in matcher
     assert "not path /litellm/health/liveliness" in matcher
+
+
+def test_litellm_responses_lose_the_node_url_header():
+    proxies = [b for b in CADDYFILE.split("reverse_proxy litellm:8000")[1:]]
+    assert len(proxies) == 2
+    assert all("header_down -X-Litellm-Model-Api-Base" in b.split("}")[0] for b in proxies)

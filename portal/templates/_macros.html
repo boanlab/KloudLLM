@@ -6,7 +6,11 @@
 {%- endif -%}
 {%- endmacro %}
 {% macro ctx(n) -%}
-{%- if n -%}{{ '%dK' % (n // 1024) if n >= 1024 else n }}{%- else -%}–{%- endif -%}
+{#- decimal, as providers quote windows: 258,048 → 258K, 1,000,000 → 1M -#}
+{%- if not n -%}–
+{%- elif n >= 1000000 -%}{{ '%gM' % ((n / 1000000) | round(1)) }}
+{%- elif n >= 1000 -%}{{ '%dK' % ((n / 1000) | round) }}
+{%- else -%}{{ n }}{%- endif -%}
 {%- endmacro %}
 {% macro code(lang, text, label='') -%}
 <div class="code">

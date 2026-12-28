@@ -26,14 +26,17 @@ curl -sf -H "Authorization: Bearer $KEY" http://localhost:8080/v1/models \
 
 - `✗ card N: X GiB charged, Y GiB available`: lower `gpu_util` or `max_len`
   of an instance on that card, or move one to another card (`cards`) or node.
-- `✗ weights missing or incomplete: ...`: `./scripts/setup.sh nodes download
-  --node <id>`; an interrupted download (`.kloudllm-downloading` left in the
-  directory) resumes.
+- `✗ weights missing or incomplete: ...` (`apply`, `check --live`; a plain
+  `check` notes it as `· weights not downloaded yet`):
+  `./scripts/setup.sh nodes download --node <id>`; an interrupted download
+  (`.kloudllm-downloading` left in the directory) resumes.
 - `✗ needs a gb10 or pro6000 card`: the model's `gpu_classes` exclude this
   card.
 - `✗ max_len N is above the native M`: lower `max_len`.
 - `✗ no answer: unreachable over SSH` (verdict `UNREACHABLE`): SSH to the
   node fails; `check --offline` works from `card_memory` meanwhile.
+- `✗ gpu_util ...` with `vLLM would not start`: the share is below weights,
+  activation and one `max_len` sequence. Raise `gpu_util` or lower `max_len`.
 - `· gpu_util ...` with `vLLM serves fewer concurrent sequences`: it fits, but
   the declared share holds less KV than `concurrent_sessions` at `max_len`.
   Raise `gpu_util` or accept it.
@@ -237,7 +240,7 @@ docker compose up -d --no-deps --force-recreate gateway
 | `manage.sh user usage` | Per-user spend against the budget (`--user <email>`) |
 | `manage.sh key show` | Plaintext keys from the local ledger |
 | `tune-host.sh --check` | Current `vm.swappiness` against the recommended value |
-| `gen-litellm-config.sh --dry-run` | The generated model list, written nowhere |
+| `gen-litellm-config.sh --dry-run` | The model list, printed; seeds only a missing config |
 | `gen-litellm-config.sh --check-prices` | Declared prices against the OpenRouter catalogue |
 
 ## Starting over (destructive)

@@ -45,6 +45,8 @@
 			reverse_proxy litellm:8000 {
 				# Streamed responses forwarded immediately
 				flush_interval -1
+				# the node URL that served the request
+				header_down -X-Litellm-Model-Api-Base
 			}
 		}
 	}
@@ -53,6 +55,7 @@
 	handle /v1/* {
 		reverse_proxy litellm:8000 {
 			flush_interval -1
+			header_down -X-Litellm-Model-Api-Base
 		}
 	}
 

@@ -379,8 +379,16 @@ role_clean() {
     [[ "$answer" == "yes" ]] || { echo "  cancelled"; return 1; }
   fi
   docker compose down -v --remove-orphans 2>&1 | sed 's/^/  /' || true
-  if [[ -d ./data ]]; then
-    rm -rf ./data && ok "./data removed" || warn "could not remove ./data — sudo may be required"
+  if [[ -d ./data ]] && ! rm -rf ./data 2>/dev/null; then
+    # postgres owns its directory (uid 999, 0700): remove it from a container
+    local image
+    image="$(grep -m1 '^postgres:' <<<"$(docker compose config --images 2>/dev/null)")" || image=postgres:16.13
+    docker run --rm -v "$PWD/data:/d" "$image" sh -c 'rm -rf /d/* /d/.[!.]*' >/dev/null 2>&1 || true
+    rm -rf ./data 2>/dev/null || true
+  fi
+  if [[ -e ./data ]]; then
+    err "could not remove ./data (sudo rm -rf ./data); a new .env password would not open the old database"
+    return 1
   fi
   ok "clean complete"
 }

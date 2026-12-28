@@ -165,11 +165,26 @@ def test_a_share_below_the_estimate_is_a_note_not_a_failure(tmp_path):
             cards: 1
             card_memory: 96GiB
             models:
-              - {id: qwen3.8-27b, max_len: 262144, gpu_util: 0.3}
+              - {id: qwen3.8-27b, max_len: 262144, gpu_util: 0.5}
         """).nodes[0]
     result = _fit(node, **{"qwen3.8-27b": 25 * GB})
     assert result.ok
     assert any("vLLM serves fewer concurrent sequences" in n for n in result.rows[0].notes)
+
+
+def test_a_share_too_small_to_start_vllm_does_not_fit(tmp_path):
+    node = _nodes(tmp_path, """
+        nodes:
+          - host: a@h1
+            gpu: pro6000
+            cards: 1
+            card_memory: 96GiB
+            models:
+              - {id: qwen3.8-27b, max_len: 262144, gpu_util: 0.3}
+        """).nodes[0]
+    result = _fit(node, **{"qwen3.8-27b": 25 * GB})
+    assert not result.ok
+    assert any("vLLM would not start" in p for p in result.rows[0].problems)
 
 
 def test_without_a_share_the_estimate_is_rendered(tmp_path):
@@ -182,9 +197,9 @@ def test_without_a_share_the_estimate_is_rendered(tmp_path):
             models: [{id: bge-reranker-v2-m3, max_len: 4096}]
         """).nodes[0]
     spec = CATALOG["bge-reranker-v2-m3"]
-    assert spec.gpu_util is not None  # the catalogue declares one
-    result = _fit(node)
-    assert result.rows[0].gpu_util == spec.gpu_util
+    assert spec.util_for("gb10") is not None and spec.util_for("pro6000") is None
+    result = _fit(node)  # a pro6000: the catalogue's share is for GB10 only
+    assert result.rows[0].gpu_util == result.rows[0].suggested
     need = sizing.per_card_need(spec.bind(_meta(spec.hf_repo, weight_bytes=2 * GB)),
                                 max_len=4096, sessions=1, tp=1, card_bytes=96 * GB)
     assert result.rows[0].suggested == sizing.gpu_util_for(need, 96 * GB)
@@ -406,3 +421,55 @@ def test_a_card_the_probe_cannot_name_keeps_the_declared_class(tmp_path, monkeyp
                         lambda *a, **k: inventory.NodeProbe(spec=spec, alive=True))
     capacity, _ = fit.probed_capacity(node)
     assert capacity.gpu_class == expected
+
+
+def test_the_catalogue_share_follows_the_card_class():
+    spec = CATALOG["qwen3.8-flash"]
+    assert (spec.util_for("gb10"), spec.util_for("pro6000"), spec.util_for("rtx5090")) == (0.81, 0.92, None)
+
+
+def test_a_hold_node_named_on_the_command_line_is_refused(tmp_path, monkeypatch, capsys):
+    from kloudllm import __main__ as cli
+    cluster = _nodes(tmp_path, """
+        nodes:
+          - host: a@h1
+            hold: true
+        """)
+    with pytest.raises(SystemExit) as e:
+        cli._selected(cluster, cluster.nodes[0].id)
+    assert e.value.code == 2 and "on hold" in capsys.readouterr().err
+
+
+def test_unknown_top_level_and_default_fields_are_errors(tmp_path):
+    with pytest.raises(ValueError, match="top-level"):
+        _nodes(tmp_path, "node:\n  - host: a@h1\n")
+    with pytest.raises(ValueError, match="defaults: unknown fields model_root"):
+        _nodes(tmp_path, "defaults: {model_root: /data}\nnodes:\n  - host: a@h1\n")
+
+
+def test_missing_weights_are_a_note_before_the_download_and_a_failure_for_apply(tmp_path):
+    from dataclasses import replace
+    node = _nodes(tmp_path, """
+        nodes:
+          - host: a@h1
+            gpu: pro6000
+            cards: 1
+            card_memory: 96GiB
+            models: [{id: bge-m3}]
+        """).nodes[0]
+    capacity, _ = fit.declared_capacity(node)
+    capacity = replace(capacity, checkpoints=frozenset())
+    spec = CATALOG["bge-m3"]
+    bound = {spec.id: spec.bind(_meta(spec.hf_repo, weight_bytes=2 * GB))}
+    plan = fit.evaluate(node, capacity, bound, {}, weights_required=False)
+    assert plan.ok and any("not downloaded yet" in n for n in plan.rows[0].notes)
+    assert not fit.evaluate(node, capacity, bound, {}).ok
+
+
+def test_a_map_gpu_util_on_an_instance_is_a_clear_error(tmp_path):
+    with pytest.raises(ValueError, match="gpu_util must be a number"):
+        _nodes(tmp_path, """
+            nodes:
+              - host: a@h1
+                models: [{id: bge-m3, gpu_util: {pro6000: 0.1}}]
+            """)

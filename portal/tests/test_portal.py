@@ -180,7 +180,7 @@ def test_the_poller_joins_servers_to_targets_and_caches() -> None:
     models = parse(CONFIG)
     snap = asyncio.run(poller.snapshot(models))
     qwen = snap.models["local/qwen3.8-27b"]
-    assert (qwen["state"], qwen["up"], qwen["servers"], qwen["nodes"]) == ("saturated", 1, 2, ["node11", "node12"])
+    assert (qwen["state"], qwen["up"], qwen["servers"], qwen["nodes"]) == ("saturated", 1, 2, ["node11"])
     assert snap.models["local/bge-m3"]["state"] == "down"  # no target for its server
     assert snap.litellm is True
     assert snap.nodes == [{"node": "node11", "up": True, "gpus": [{"gpu": "0", "name": "GB10", "util": 50.0}],
@@ -188,6 +188,34 @@ def test_the_poller_joins_servers_to_targets_and_caches() -> None:
     n = len(calls)
     asyncio.run(poller.snapshot(models))
     assert len(calls) == n  # within the TTL: no new scrape
+
+
+def test_without_the_target_list_local_state_is_unknown_not_down() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health/liveliness":
+            return httpx.Response(200, text="ok")
+        return httpx.Response(503)
+
+    poller = status.Poller("http://shim:9200", "http://litellm:8000", transport=httpx.MockTransport(handle))
+    snap = asyncio.run(poller.snapshot(parse(CONFIG)))
+    assert snap.error and "metrics-shim" in snap.error
+    assert {s["state"] for s in snap.models.values()} == {"unknown"}
+
+
+def test_the_gate_cap_override_reaches_the_portal() -> None:
+    caps = catalog.cap_overrides('{"local/qwen3.8-27b": 0}')
+    qwen = by_name(parse(CONFIG, caps=caps))["local/qwen3.8-27b"]
+    assert qwen.cap == 0
+    busy = status.model_state(qwen, [status.Server(up=True, running=9, waiting=0)])
+    assert busy["state"] != "saturated"  # gate off: no 429 to predict
+    assert catalog.cap_overrides("not json") == {}
+
+
+def test_context_reads_in_decimal_units(client) -> None:
+    from jinja2 import Environment, FileSystemLoader
+    env = Environment(loader=FileSystemLoader(ROOT / "templates"))
+    ctx = env.get_template("_macros.html").module.ctx
+    assert [str(ctx(n)) for n in (258048, 1000000, 131072, 512, None)] == ["258K", "1M", "131K", "512", "–"]
 
 
 def test_examples_use_the_route_and_never_a_key() -> None:
@@ -240,7 +268,8 @@ def test_pages_render(client) -> None:
         response = client.get(path, headers={"host": "kloudllm.lab:8080"})
         assert response.status_code == 200, path
         assert "http://kloudllm.lab:8080/v1" in response.text
-    assert client.get("/portal/models/nope").status_code == 404
+    missing = client.get("/portal/models/nope")
+    assert missing.status_code == 404 and "모델 목록" in missing.text  # a page, not raw JSON
     assert client.get("/", follow_redirects=False).headers["location"] == "/portal/"
 
 
@@ -248,6 +277,12 @@ def test_the_model_page_shows_the_twin_and_the_429(client) -> None:
     text = client.get("/portal/models/local/qwen3.8-27b").text
     assert "local_saturated" in text and "/portal/models/qwen/qwen3.8-27b" in text
     assert "gpu-1" not in text
+
+
+def test_the_api_page_retry_example_names_a_served_model(client) -> None:
+    text = client.get("/portal/api").text
+    assert 'model=&#34;local/qwen3.8-27b&#34;, fallback=&#34;qwen/qwen3.8-27b&#34;' in text \
+        or 'model="local/qwen3.8-27b", fallback="qwen/qwen3.8-27b"' in text
 
 
 def test_json_endpoints(client) -> None:

@@ -18,6 +18,7 @@ app    create  --name <app> [--admin] [--budget <$>] [--duration <1mo>] [--tpm <
                                               also do everything else an admin can; team admins
                                               need a LiteLLM Enterprise license)
        rotate  --name <app>                 ← a new key for the app; the old one is revoked
+       delete  --name <app> [--yes]         ← revoke the app's keys, remove its team (and admin user)
        list
 
 team   create  --alias <name> [--budget <$>] [--duration <1mo>] [--tpm <n>] [--rpm <n>] [--models a,b,c]
@@ -30,18 +31,20 @@ team   create  --alias <name> [--budget <$>] [--duration <1mo>] [--tpm <n>] [--r
 user   list
        delete  --id <email>
        usage   [--user <email>]             ← spend vs monthly budget
-       topup   --user <email> --amount <N>  ← monthly limit +$N until the next budget reset
+       topup   --user <email> --amount <N>  ← monthly limit +$N until the next budget reset;
+                                              reverted by the next user usage/topup run (cron it)
 
        Applications holding an app key create their own users and keys.
 
 key    issue   --user <email> [--team <alias>] [--alias <name>] [--budget <$>] [--rpm <n>] [--tpm <n>]
+                                            ← no --team: a key outside any team
        issue   --service <name> [--budget <$>] [--rpm <n>] [--tpm <n>]   ← service account (500 RPM, 1M TPM unless given)
-       list    [--user <email>]             ← LiteLLM view, token hash prefix only
+       list    [--user <email>]             ← LiteLLM view: alias, token hash (revoke takes it)
        show    [--user <email>]             ← plaintext keys from the local ledger
-       revoke  --key <sk-...>
+       revoke  --key <sk-... or token hash>
 
 EOF
-  exit 1
+  exit "${1:-1}"
 }
 
 require_arg() { [[ -n "$2" ]] || { err "$1 required"; exit 1; }; }
@@ -66,7 +69,7 @@ cmd_team_create() {
   done
   require_arg --alias "$alias"
 
-  local existing; existing=$(team_id_by_alias "$alias")
+  local existing; existing=$(team_id_by_alias "$alias") || exit 1
   if [[ -n "$existing" ]]; then
     echo "team exists: $alias (id=$existing)"; echo "$existing"; return 0
   fi
@@ -98,14 +101,26 @@ cmd_team_create() {
 }
 
 cmd_team_list() {
-  litellm_get "/team/list" | jq -r '.[] | "\(.team_id)\t\(.team_alias)\tbudget:\(.max_budget)$\tmodels:\(.models // [] | join(","))"'
+  litellm_get "/team/list" | jq -r '.[] | "\(.team_id)\t\(.team_alias)\tbudget:\(if .max_budget == null then "unlimited" else "\(.max_budget)$" end)\tmodels:\(if (.models // []) == [] then "all" else (.models | join(",")) end)"'
+}
+
+# Drop a team from the local record of created teams
+__forget_team() {
+  local cache="${DATA_DIR}/teams.json"
+  [[ -f "$cache" ]] || return 0
+  if jq --arg id "$1" 'map(select(.team_id != $id))' "$cache" > "${cache}.tmp" 2>/dev/null; then
+    mv "${cache}.tmp" "$cache"
+  else
+    rm -f "${cache}.tmp"
+  fi
 }
 
 cmd_team_delete() {
   local id=""
   while [[ $# -gt 0 ]]; do case "$1" in --id) need_val "$@"; id="$2"; shift 2 ;; *) shift ;; esac; done
   require_arg --id "$id"
-  litellm_post "/team/delete" "{\"team_ids\":[\"$id\"]}" | jq .
+  litellm_post "/team/delete" "$(jq -n --arg id "$id" '{team_ids: [$id]}')" | jq .
+  __forget_team "$id"
 }
 
 # Restricted teams: models no list names any more are dropped; nothing is added.
@@ -246,7 +261,8 @@ cmd_app_create() {
   require_arg --name "$name"
   [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { err "--name: lowercase letters, digits and -: $name"; exit 1; }
   local team; team="$(__app_team "$name")"
-  [[ -n "$(team_id_by_alias "$team")" ]] && { err "app exists: $name (rotate its key with: app rotate --name $name)"; exit 1; }
+  local existing; existing=$(team_id_by_alias "$team") || exit 1
+  [[ -n "$existing" ]] && { err "app exists: $name (rotate its key with: app rotate --name $name)"; exit 1; }
   local models_json='[]'
   [[ -n "$models" ]] && models_json=$(echo "$models" | tr ',' '\n' | jq -R . | jq -s .)
   local payload; payload=$(jq -n --arg a "$team" --argjson m "$models_json" --arg d "$duration" \
@@ -266,15 +282,58 @@ cmd_app_create() {
   local key; key=$(__app_issue_key "$name" "$team_id" "$owner") || exit 1
   ok "app created: $name (team $team, id=$team_id${owner:+, admin user $owner})"
   echo "KEY: $key"
-  echo "  give the application this key and the base URL (ledger: ${DATA_DIR}/keys.json)"
+  echo "  give the application this key and the base URL ${LITELLM_URL%/litellm}/v1"
+  echo "  (from another host: ./scripts/setup.sh urls; ledger: ${DATA_DIR}/keys.json)"
+}
+
+cmd_app_delete() {
+  local name="" yes="${YES:-0}"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) need_val "$@"; name="$2"; shift 2 ;;
+      --yes|-y) yes=1; shift ;;
+      *) err "Unknown: $1"; exit 1 ;;
+    esac
+  done
+  require_arg --name "$name"
+  local team_id; team_id=$(team_id_by_alias "$(__app_team "$name")") || exit 1
+  [[ -n "$team_id" ]] || { err "no such app: $name (./scripts/manage.sh app list)"; exit 1; }
+  if [[ "$yes" != 1 ]]; then
+    local answer=""
+    read -r -p "delete app $name: revoke its keys and remove its team? [y/N] " answer || true
+    [[ "$answer" == [yY]* ]] || { echo "nothing deleted"; exit 1; }
+  fi
+  local listing tokens owner
+  listing=$(litellm_get "/key/list?return_full_object=true&team_id=${team_id}") || exit 1
+  tokens=$(jq -c '[.keys[].token]' <<<"$listing")
+  owner=$(jq -r --arg a "app-$name-key" 'first(.keys[] | select(.key_alias == $a) | .user_id // empty) // ""' <<<"$listing")
+  if [[ "$tokens" != "[]" ]]; then
+    litellm_post "/key/delete" "$(jq -n --argjson k "$tokens" '{keys: $k}')" >/dev/null \
+      || { err "revoking the app's keys failed; nothing else changed"; exit 1; }
+  fi
+  litellm_post "/team/delete" "$(jq -n --arg id "$team_id" '{team_ids: [$id]}')" >/dev/null \
+    || { err "keys revoked, but removing team $team_id failed: manage.sh team delete --id $team_id"; exit 1; }
+  __forget_team "$team_id"
+  if [[ "$owner" == "app-$name" ]]; then
+    litellm_post "/user/delete" "$(jq -n --arg u "$owner" '{user_ids: [$u]}')" >/dev/null \
+      || warn "the admin user $owner remains: manage.sh user delete --id $owner"
+  fi
+  local cache="${DATA_DIR}/keys.json"
+  if [[ -w "$cache" ]] && jq --arg a "^app-$name-key(-retired.*)?$" 'map(select((.key_alias // "") | test($a) | not))' \
+       "$cache" > "${cache}.tmp" 2>/dev/null; then
+    mv "${cache}.tmp" "$cache"; chmod 600 "$cache"
+  else
+    rm -f "${cache}.tmp"
+  fi
+  ok "app deleted: $name ($(jq length <<<"$tokens") key(s) revoked, team $team_id removed)"
 }
 
 cmd_app_rotate() {
   local name=""
   while [[ $# -gt 0 ]]; do case "$1" in --name) need_val "$@"; name="$2"; shift 2 ;; *) err "Unknown: $1"; exit 1 ;; esac; done
   require_arg --name "$name"
-  local team_id; team_id=$(team_id_by_alias "$(__app_team "$name")")
-  [[ -n "$team_id" ]] || { err "no such app: $name"; exit 1; }
+  local team_id; team_id=$(team_id_by_alias "$(__app_team "$name")") || exit 1
+  [[ -n "$team_id" ]] || { err "no such app: $name (./scripts/manage.sh app list)"; exit 1; }
   local listing old owner
   listing=$(litellm_get "/key/list?return_full_object=true&team_id=${team_id}")
   old=$(jq -r --arg a "app-$name-key" '[.keys[] | select(.key_alias == $a) | .token] | join(",")' <<<"$listing")
@@ -399,7 +458,7 @@ cmd_user_topup() {
   jq --arg u "$user_id" --argjson o "$original" --arg e "$expires" \
      'map(select(.user_id != $u)) + [{user_id:$u, original_budget:$o, expires_at:$e}]' "$f" > "$f.tmp" \
      && mv "$f.tmp" "$f" && chmod 600 "$f"
-  ok "top-up: ${user_id} +\$${amount}  (monthly limit \$${curbud} → \$${new}; spend \$${spend} preserved; auto-reverts to \$${original} after the ${expires%%T*} reset)"
+  ok "top-up: ${user_id} +\$${amount}  (monthly limit \$${curbud} → \$${new}; spend \$${spend} preserved; back to \$${original} after the ${expires%%T*} reset, on the next user usage/topup run)"
 }
 
 cmd_user_delete() {
@@ -452,7 +511,7 @@ KEY_RPM_DEFAULT=500
 KEY_TPM_DEFAULT=1000000
 
 cmd_key_issue() {
-  local user_id="" team_alias="default" key_alias="" budget=9999 service=""
+  local user_id="" team_alias="" key_alias="" budget=9999 service=""
   local rpm="$KEY_RPM_DEFAULT" tpm="$KEY_TPM_DEFAULT"
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -476,7 +535,8 @@ cmd_key_issue() {
       if grep -q 'already exists' <<<"$result"; then
         # LiteLLM holds no plaintext to recover
         err "service key alias '$alias' already exists in LiteLLM."
-        err "  → check with ./scripts/manage.sh key list, then rotate: key revoke --key <stale>"
+        err "  → its plaintext, if issued here: ./scripts/manage.sh key show"
+        err "  → or replace it: key list (its token hash), key revoke --key <hash>, then issue again"
         err "    or use a different service name: key issue --service <new-name>"
         return 1
       fi
@@ -493,16 +553,24 @@ cmd_key_issue() {
 
   local team_id=""
   if [[ -n "$team_alias" ]]; then
-    team_id=$(team_id_by_alias "$team_alias")
-    [[ -z "$team_id" ]] && { err "team not found: $team_alias"; exit 1; }
+    team_id=$(team_id_by_alias "$team_alias") || exit 1
+    [[ -z "$team_id" ]] && { err "team not found: $team_alias (./scripts/manage.sh team list)"; exit 1; }
   fi
   [[ -z "$key_alias" ]] && key_alias="${user_id%%@*}-key"
 
   local payload; payload=$(jq -n \
     --arg u "$user_id" --arg t "$team_id" --arg a "$key_alias" --argjson b "$budget" \
     --argjson r "$rpm" --argjson tp "$tpm" \
-    '{user_id:$u, team_id:$t, key_alias:$a, max_budget:$b, budget_duration:"1mo", rpm_limit:$r, tpm_limit:$tp}')
-  local result; result=$(litellm_post "/key/generate" "$payload")
+    '{user_id:$u, key_alias:$a, max_budget:$b, budget_duration:"1mo", rpm_limit:$r, tpm_limit:$tp}
+     + (if $t == "" then {} else {team_id:$t} end)')
+  local result
+  if ! result=$(litellm_post "/key/generate" "$payload" 2>&1); then
+    if grep -q 'already exists' <<<"$result"; then
+      err "key alias '$key_alias' already exists: give another with --alias, or see key show / key list"
+      exit 1
+    fi
+    err "$result"; exit 1
+  fi
   local key; key=$(echo "$result" | jq -r '.key')
   echo "key: $key_alias"
   echo "KEY: $key"
@@ -514,7 +582,7 @@ cmd_key_list() {
   while [[ $# -gt 0 ]]; do case "$1" in --user) need_val "$@"; user_id="$2"; shift 2 ;; *) shift ;; esac; done
   local ep="/key/list?return_full_object=true"; [[ -n "$user_id" ]] && ep+="&user_id=${user_id}"
   litellm_get "$ep" | jq -r '.keys[]
-    | "\(.key_alias // "unnamed")\t\((.token // "?")[0:20])...\tuser:\(.user_id // "-")\tbudget:\(.max_budget)$\tspend:\(.spend // 0)$"'
+    | "\(.key_alias // "unnamed")\t\(.token // "?")\tuser:\(.user_id // "-")\tbudget:\(if .max_budget == null then "unlimited" else "\(.max_budget)$" end)\tspend:\(.spend // 0)$"'
 }
 
 # Plaintext keys from the ledger
@@ -525,7 +593,7 @@ cmd_key_show() {
   [[ -f "$cache" ]] || { err "no stored keys ($cache not created) — recorded only after key issue"; return 1; }
   local rows; rows=$(jq -r --arg u "$user_id" \
     '[.[] | select($u == "" or .user_id == $u)][]
-     | "\(.user_id // "-")\t\(.key_alias)\t\(.key)\tbudget:\(.max_budget)$\t\(.issued_at)"' "$cache")
+     | "\(.user_id // "-")\t\(.key_alias)\t\(.key)\tbudget:\(if .max_budget == null then "unlimited" else "\(.max_budget)$" end)\t\(.issued_at)"' "$cache")
   [[ -z "$rows" ]] && { err "no matching stored keys${user_id:+ (user=$user_id)}"; return 1; }
   echo "$rows"
 }
@@ -536,6 +604,13 @@ cmd_key_revoke() {
   require_arg --key "$key"
   litellm_post "/key/delete" "$(KLOUDLLM_KEY="$key" jq -n '{keys: [$ENV.KLOUDLLM_KEY]}')" | jq .
   local cache="${DATA_DIR}/keys.json"
+  # given the token hash (key list), the ledger entry is the key whose SHA-256 it is
+  if [[ -f "$cache" && "$key" != sk-* ]]; then
+    local k
+    while IFS= read -r k; do
+      [[ -n "$k" && "$(printf '%s' "$k" | sha256sum | cut -d' ' -f1)" == "$key" ]] && { key="$k"; break; }
+    done < <(jq -r '.[].key // empty' "$cache" 2>/dev/null)
+  fi
   if [[ -f "$cache" ]] && KLOUDLLM_KEY="$key" jq 'map(select(.key != $ENV.KLOUDLLM_KEY))' "$cache" > "${cache}.tmp" 2>/dev/null; then
     mv "${cache}.tmp" "$cache"; chmod 600 "$cache"
   else
@@ -543,6 +618,7 @@ cmd_key_revoke() {
   fi
 }
 
+for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage 0; }; done
 (( $# < 2 )) && usage
 resource="$1"; action="$2"; shift 2
 case "${resource}/${action}" in
@@ -553,6 +629,7 @@ case "${resource}/${action}" in
   team/models)  cmd_team_models "$@" ;;
   app/create)   cmd_app_create "$@" ;;
   app/rotate)   cmd_app_rotate "$@" ;;
+  app/delete)   cmd_app_delete "$@" ;;
   app/list)     cmd_app_list ;;
   user/list)    cmd_user_list ;;
   user/usage)   cmd_user_usage "$@" ;;

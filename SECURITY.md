@@ -21,9 +21,11 @@ This backend runs inside a private network. Six properties follow from that:
 - **Model access is per key.** `/v1/*` and `/litellm/*` are authenticated by
   LiteLLM virtual keys. Each application holds its own team key
   (`manage.sh app create`), with the team's budget and model list; the master
-  key stays with the operator and is the only key for the admin API.
+  key stays with the operator. An app created with `--admin` gets a key owned
+  by a `proxy_admin` user, which can do whatever the master key can: hold it
+  as carefully.
 - **LiteLLM's admin API and admin UI are reachable** at `/litellm/*`,
-  authenticated by the master key only. LiteLLM routes that call every
+  authenticated by the master key or an `--admin` app key. LiteLLM routes that call every
   deployment or show internals (`/health`, `/debug/*`) answer 403 at the
   gateway.
 - **A request cannot reroute itself.** Body fields that would point LiteLLM at

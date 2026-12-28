@@ -31,10 +31,14 @@
   {% endif %}
 </dl>
 <div class="note">
-  {% if model.twin %}
+  {#- cap 0: the gate is off for this model, nothing answers 429 -#}
+  {% set saturable = model.gated and model.cap != 0 %}
+  {% if model.twin and saturable %}
   <p><b>가득 차면</b> <code>429</code> (<code>local_saturated</code>). 잠시 뒤 재시도하거나
   <a href="{{ prefix }}/models/{{ model.twin }}"><code>{{ model.twin }}</code></a>{% if twin %} ({{ price(twin) }}){% endif %} 로 보낸다 (외부 전송).</p>
-  {% elif model.gated %}
+  {% elif model.twin %}
+  <p>OpenRouter 버전: <a href="{{ prefix }}/models/{{ model.twin }}"><code>{{ model.twin }}</code></a>{% if twin %} ({{ price(twin) }}){% endif %} (외부 전송)</p>
+  {% elif saturable %}
   <p><b>가득 차면</b> <code>429</code> (<code>local_saturated</code>). <code>Retry-After</code> 초 뒤 재시도한다.</p>
   {% elif model.twin_of %}
   <p>로컬 버전: <a href="{{ prefix }}/models/{{ model.twin_of }}"><code>{{ model.twin_of }}</code></a> (무료, 내부 처리)</p>

@@ -52,7 +52,7 @@ resp = client.chat.completions.create(
     model="{name}",
     messages=[{{"role": "user", "content": {json.dumps(body["messages"][0]["content"], ensure_ascii=False)}}}]{py_kwargs},
 )
-print(resp.choices[0].message){extra}"""
+print(resp.choices[0].message.content){extra}"""
         stream = f"""from openai import OpenAI
 import os
 
@@ -164,6 +164,8 @@ def agent_guides(base: str, model: str, small: str, context: int | None) -> list
     ctx = context or 131072
     claude_env = {
         "ANTHROPIC_BASE_URL": base,
+        # unknown model names are assumed to hold 1M tokens; vLLM refuses past max_len
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(ctx),
         "ANTHROPIC_AUTH_TOKEN": "<발급받은 키>",
         "ANTHROPIC_MODEL": model,
         "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
@@ -190,8 +192,9 @@ def agent_guides(base: str, model: str, small: str, context: int | None) -> list
                  f"  -d '{_json({'model': model, 'max_tokens': 16, 'messages': [{'role': 'user', 'content': '안녕'}]})}'"),
             ],
             "notes": [
-                "/status 에서 base URL 을 확인한다.",
+                "Claude Code 안에서 /status 를 입력해 base URL 이 이 주소인지 확인한다.",
                 "Claude 외 모델은 공식 지원 대상이 아니라 품질이 모델마다 다르다.",
+                "로컬 모델은 Claude Code 에서 thinking 없이 답한다(스트리밍 호환을 위해 꺼 둔다).",
             ],
         },
         {
