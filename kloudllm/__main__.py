@@ -6,6 +6,11 @@
     python3 -m kloudllm render --node N [--offline]     the node's compose file, printed
     python3 -m kloudllm apply [--node N] [-y] [--force] check, then bring nodes to nodes.yaml
     python3 -m kloudllm endpoints [--write-env]         where each model answers (.env keys)
+    python3 -m kloudllm add-node HOST [--address A]     list a node in nodes.yaml
+    python3 -m kloudllm remove-node NODE                 drop a node from nodes.yaml
+    python3 -m kloudllm deploy MODEL... [--node N]       place models where they fit (nodes.yaml)
+    python3 -m kloudllm undeploy MODEL... [--node N]     take models out of nodes.yaml
+    python3 -m kloudllm models                           catalogue models and their nodes
     python3 -m kloudllm list                             nodes.yaml as TSV, for the shell scripts
     python3 -m kloudllm catalog                          models.yaml as TSV, for the shell scripts
 
@@ -16,12 +21,13 @@ nodes.example.yaml); NODE_API_KEY and HF_TOKEN from the environment, else .env.
 from __future__ import annotations
 
 import argparse
+import copy
 import os
 import sys
 from pathlib import Path
 from typing import Optional
 
-from kloudllm import catalog, compose, fit, nodes, remote
+from kloudllm import catalog, compose, fit, nodes, plan, remote
 from kloudllm.types import GB
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -274,6 +280,85 @@ def cmd_endpoints(args) -> int:
     return 0
 
 
+def _edit(fn) -> int:
+    """nodes.yaml read, edited by ``fn(data, catalogue)``, written when changed."""
+    path = _nodes_file()
+    data = plan.read(path)
+    before = copy.deepcopy(data)
+    try:
+        rc = fn(data, catalog.load(MODELS_YAML))
+    except (KeyError, ValueError) as e:
+        print(f"error: {e.args[0] if e.args else e}", file=sys.stderr)
+        return 2
+    if data != before:
+        plan.write(path, data)
+    return rc
+
+
+def _err(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
+
+
+def cmd_add_node(args) -> int:
+    def run(data, cat) -> int:
+        if not plan.add_node(data, cat, args.host, args.address):
+            _err(f"  · {args.host} is already in nodes.yaml")
+        print(nodes.parse(data, cat).node(args.host).id)
+        return 0
+    return _edit(run)
+
+
+def cmd_remove_node(args) -> int:
+    def run(data, cat) -> int:
+        print(plan.remove_node(data, cat, args.node))
+        return 0
+    return _edit(run)
+
+
+def cmd_deploy(args) -> int:
+    def run(data, cat) -> int:
+        _err("· probing the nodes over SSH ...")
+        placements, failures = plan.place(data, cat, args.models, key=args.node, log=_err)
+        for p in placements:
+            detail = [f"card {','.join(map(str, p.cards))}"] if p.cards else []
+            if p.max_len:
+                detail.append(f"max_len {p.max_len} (full context does not fit)")
+            _err(f"  ✓ {p.model} → {p.node}" + (f" ({'; '.join(detail)})" if detail else ""))
+            print(f"{p.node}\t{p.model}")
+        for f in failures:
+            _err(f"  ✗ {f}")
+        if args.dry_run:
+            data.clear()
+            data.update(plan.read(_nodes_file()))
+        return 1 if failures else 0
+    return _edit(run)
+
+
+def cmd_undeploy(args) -> int:
+    def run(data, cat) -> int:
+        removed = plan.unplace(data, cat, args.models, args.node)
+        for node_id, model in removed:
+            print(f"{node_id}\t{model}")
+        missing = set(args.models) - {m for _, m in removed}
+        for m in sorted(missing):
+            _err(f"  · {m}: not in nodes.yaml" + (f" on {args.node}" if args.node else ""))
+        return 0
+    return _edit(run)
+
+
+def cmd_models(args) -> int:
+    del args
+    cluster = _load(required=False)
+    where: dict[str, list[str]] = {}
+    for n in cluster.nodes:
+        for i in n.instances:
+            where.setdefault(i.model.id, []).append(n.id + (" (hold)" if n.hold else ""))
+    print(f"{'MODEL':<24} {'KIND':<14} NODES")
+    for s in catalog.load(MODELS_YAML).values():
+        print(f"{s.id:<24} {s.api:<14} {', '.join(where.get(s.id, [])) or '-'}")
+    return 0
+
+
 def cmd_list(args) -> int:
     """TSV per node: id, host, remote_dir, models_root, hold, models, gpu_exporter."""
     del args
@@ -333,6 +418,27 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--write-env", action="store_true", help="write NODE_* keys into .env")
     p.set_defaults(func=cmd_endpoints)
 
+    p = sub.add_parser("add-node", help="list a node in nodes.yaml")
+    p.add_argument("host", help="SSH target, user@host")
+    p.add_argument("--address", help="address LiteLLM calls (default: the SSH host)")
+    p.set_defaults(func=cmd_add_node)
+
+    p = sub.add_parser("remove-node", help="drop a node from nodes.yaml")
+    p.add_argument("node")
+    p.set_defaults(func=cmd_remove_node)
+
+    p = sub.add_parser("deploy", help="place models on the nodes with the most room")
+    p.add_argument("models", nargs="+")
+    p.add_argument("--node", help="this node only")
+    p.add_argument("--dry-run", action="store_true", help="show the placement, write nothing")
+    p.set_defaults(func=cmd_deploy)
+
+    p = sub.add_parser("undeploy", help="take models out of nodes.yaml")
+    p.add_argument("models", nargs="+")
+    p.add_argument("--node", help="this node only")
+    p.set_defaults(func=cmd_undeploy)
+
+    sub.add_parser("models", help="catalogue models and their nodes").set_defaults(func=cmd_models)
     sub.add_parser("list", help="nodes.yaml as TSV").set_defaults(func=cmd_list)
     sub.add_parser("catalog", help="models.yaml as TSV").set_defaults(func=cmd_catalog)
 

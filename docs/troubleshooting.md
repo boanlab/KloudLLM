@@ -17,6 +17,18 @@ curl -sf -H "Authorization: Bearer $KEY" http://localhost:8080/v1/models \
 pooling and transcription, 600 s for `qwen3.8-27b`, 1500 s for
 `qwen3.8-flash`, 300 s otherwise.
 
+## nodes add or deploy stops
+
+| Message | Fix |
+|---|---|
+| `no key login to <host>` | `ssh-copy-id <host>` once, then rerun |
+| `no passwordless sudo` | Run the printed `sudoers.d` command, then rerun |
+| `no working NVIDIA driver` | Install the R580+ driver, reboot, rerun |
+| `missing ...; no apt-get` | Install the listed packages by hand (non-Debian node) |
+| `<model>: fits on no node` | `undeploy` something, or add a node |
+| `<model>: already on <node>` | Deployed; `--node <other>` adds a second copy |
+| `download failed on <node>` | Rerun `deploy`; the download resumes |
+
 ## nodes check says it does not fit
 
 | Message | Fix |
@@ -26,7 +38,7 @@ pooling and transcription, 600 s for `qwen3.8-27b`, 1500 s for
 | `✗ needs a gb10 or pro6000 card` | The model's `gpu_classes` exclude this card |
 | `✗ max_len N is above the native M` | Lower `max_len` |
 | `✗ no answer: unreachable over SSH` | Fix SSH; `check --offline` works meanwhile |
-| `✗ gpu_util ...` / `vLLM would not start` | Raise `gpu_util` or lower `max_len` |
+| `✗ ... holds ...` / `vLLM would not start` | Raise `gpu_util` or lower `max_len` |
 | `· gpu_util ...` / `fewer concurrent sequences` | Fits, with less KV than `concurrent_sessions` needs |
 
 A plain `check` notes missing weights as `· weights not downloaded yet`.

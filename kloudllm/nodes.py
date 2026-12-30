@@ -173,7 +173,11 @@ def _remote_dir(host: str, value: str) -> str:
 
 def load(path: Path | str, catalog: dict[str, ModelSpec]) -> Cluster:
     """nodes.yaml parsed against the catalogue."""
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    return parse(yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}, catalog)
+
+
+def parse(data: Any, catalog: dict[str, ModelSpec]) -> Cluster:
+    """nodes.yaml data parsed against the catalogue."""
     if not isinstance(data, dict):
         raise ValueError("nodes.yaml: expected `defaults:` and `nodes:` at the top")
     foreign = sorted(set(data) - {"defaults", "nodes"})
