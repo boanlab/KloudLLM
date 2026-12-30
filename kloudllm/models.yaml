@@ -1,33 +1,25 @@
-# Model catalogue: what each model is and how a node serves it. Placement is in
-# nodes.yaml (see nodes.example.yaml), whose instance settings override these
-# defaults. `args` are model-specific flags; the renderer adds model path, served
-# name, port, --max-model-len, --gpu-memory-utilization and
-# --tensor-parallel-size (vllm-omni: path, name and port only). Fields at the bottom.
+# Model catalogue; placement and per-instance overrides in nodes.yaml.
+# Fields and defaults: docs/models.md#catalogue-fields
+# Rendered, so not in args: path, served name, port, --max-model-len,
+# --gpu-memory-utilization, --tensor-parallel-size (vllm-omni: path, name, port).
+# Key order: identity, sizing, runtime, LiteLLM registration.
 
 models:
-  # Chat: conversation, vision, coding, deep research. Dense, hybrid attention
-  # (16 of 64 layers hold KV), NVFP4.
+  # Chat, vision, coding, deep research. Dense NVFP4; 16 of 64 layers hold KV.
   - id: qwen3.8-27b
     hf_repo: unsloth/Qwen3.8-27B-NVFP4
     dir: qwen3.8-27b-nvfp4
     port: 8001
     max_len: 262144
-    # Measured on GB10; other cards are sized from the estimate
+    # Measured on GB10
     gpu_util: {gb10: 0.55}
-    # Measured: the vision tower, MTP head and BF16 embeddings sit outside the
-    # NVFP4 parameter count
+    # Incl. vision tower, MTP head, BF16 embeddings
     weight: 21.3GiB
-    openrouter: qwen/qwen3.8-27b
-    # Deep research runs for minutes
-    timeout: 3600
-    max_inflight: 128
-    # Against repeated list items; vLLM's --override-generation-config ignores it
-    presence_penalty: 1.0
     start_period: 600
     args:
       - --kv-cache-dtype
       - fp8
-      # >= 16384 for the vision mm-budget
+      # Vision mm-budget minimum
       - --max-num-batched-tokens
       - "16384"
       - --enable-auto-tool-choice
@@ -35,42 +27,40 @@ models:
       - qwen3_xml
       - --reasoning-parser
       - qwen3
-      # Thinking off by default; enabled per request via chat_template_kwargs
+      # Thinking off unless requested
       - --default-chat-template-kwargs
       - '{"enable_thinking": false}'
-      # Required: the hybrid model's conv-state cache bounds CUDA-graph capture
+      # Required: conv-state cache bounds CUDA-graph capture
       - --max-num-seqs
       - "128"
-      # MTP speculative decoding from the checkpoint's own draft head
+      # MTP speculative decoding
       - --speculative-config
       - '{"method":"mtp","num_speculative_tokens":5}'
-      # With hybrid attention, MTP and the fp8 KV cache a reused prefix yields
-      # garbage tokens
+      # Prefix reuse breaks with hybrid attention, MTP and fp8 KV
       - --no-enable-prefix-caching
       - --trust-remote-code
+    openrouter: qwen/qwen3.8-27b
+    # Deep research runs for minutes
+    timeout: 3600
+    max_inflight: 128
+    presence_penalty: 1.0
 
-  # Quality and judging. MoE (512 experts, 10 active), hybrid attention (12 of
-  # 48 layers hold KV), NVFP4 body, FP8 PLE table (48 GiB; page cache on GB10,
-  # pinned system RAM on a discrete card).
+  # Quality and judging. MoE NVFP4 (512 experts, 10 active); 12 of 48 layers
+  # hold KV; 48 GiB FP8 PLE table off the GPU.
   - id: qwen3.8-flash
     hf_repo: nvidia/Qwen3.8-Flash-Next-NVFP4
     dir: qwen3.8-flash-next-nvfp4
     port: 8004
     max_len: 131072
     gpu_util: {gb10: 0.81, pro6000: 0.92}
-    # Resident size; PLE table off the GPU budget
+    # PLE table excluded
     weight: 78.3GiB
     activation: 6GiB
     concurrent_sessions: 8
-    openrouter: qwen/qwen3.8-flash
-    timeout: 3600
-    max_inflight: 16
-    # Checkpoint default 1.0 mixes Chinese/Japanese words into Korean answers
-    temperature: 0.4
-    # About 15 minutes to load
-    start_period: 1500
-    # Needs a GB10 or an RTX PRO 6000 (with 64 GiB of system RAM for the table)
+    # PRO 6000 also needs 64 GiB system RAM for the PLE table
     gpu_classes: [gb10, pro6000]
+    # ~15 min load
+    start_period: 1500
     args:
       - --kv-cache-dtype
       - fp8
@@ -88,28 +78,30 @@ models:
       - --speculative-config
       - '{"method":"mtp","num_speculative_tokens":2}'
       - --trust-remote-code
-    # PLE table: read from the checkpoint files on unified memory, pinned host
-    # RAM on a discrete card
+    # PLE table: disk offload on GB10, pinned host RAM elsewhere
     args_by_class:
       gb10: [--engram-config, '{"disk_offload": true}']
       default: [--engram-config, "{}"]
+    openrouter: qwen/qwen3.8-flash
+    timeout: 3600
+    max_inflight: 16
+    temperature: 0.4
 
-  # Transcription, /v1/audio/transcriptions. No external fallback.
+  # Transcription, /v1/audio/transcriptions
   - id: whisper-large-v3
     hf_repo: openai/whisper-large-v3
     port: 9000
     runner: transcription
-    # 448-token decoder window; longer audio is split server-side
+    # Decoder window; longer audio split server-side
     max_len: 448
     gpu_util: {gb10: 0.14}
-    # Measured; the checkpoint metadata gives no parameter count
     weight: 3.1GiB
     start_period: 120
     env:
-      # Upload ceiling in MB (vLLM's default 25 rejects an hour of m4a)
+      # Upload ceiling, MB
       VLLM_MAX_AUDIO_CLIP_FILESIZE_MB: "100"
 
-  # Retrieval reranking, /v1/rerank
+  # Reranking, /v1/rerank
   - id: bge-reranker-v2-m3
     hf_repo: BAAI/bge-reranker-v2-m3
     port: 8009
@@ -120,7 +112,7 @@ models:
     gpu_util: {gb10: 0.06}
     start_period: 120
 
-  # Retrieval embeddings, /v1/embeddings
+  # Embeddings, /v1/embeddings
   - id: bge-m3
     hf_repo: BAAI/bge-m3
     port: 8003
@@ -129,8 +121,7 @@ models:
     gpu_util: {gb10: 0.08}
     start_period: 120
 
-  # Image generation and editing (vllm-omni): /v1/images/generations and
-  # /v1/images/edits. Sized by weight and activation, no context or KV.
+  # Image generation and editing (vllm-omni), /v1/images/*. No KV.
   - id: z-image-turbo
     hf_repo: Tongyi-MAI/Z-Image-Turbo
     port: 8091
@@ -149,64 +140,25 @@ models:
     hf_repo: Qwen/Qwen-Image-Edit-2511
     port: 8093
     runner: image
-    # Takes an input picture: /v1/images/edits
     edits: true
     weight: 56GiB
     activation: 2GiB
 
-  # Speech synthesis (vllm-omni), /v1/audio/speech. Two stages (talker,
-  # code2wav) with their own card shares; the bundled 0.3 each would take 57 GiB
-  # of a 95 GiB card. weight: talker + speech tokenizer, rounded up; activation:
-  # stage budgets less the weight. Cards under ~48 GiB need larger shares
-  # (instance `args`).
+  # Speech synthesis (vllm-omni), /v1/audio/speech. Per-stage memory shares;
+  # cards under ~48 GiB need larger ones (instance `args`).
   - id: qwen3-tts
     hf_repo: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
     port: 8094
     runner: speech
+    # Talker + tokenizer
     weight: 4.5GiB
+    # Stage budgets less weight
     activation: 5GiB
     args:
       - --trust-remote-code
-      # Blackwell (sm_120) graph capture is untested here
+      # sm_120 graph capture untested
       - --enforce-eager
       - --stage-overrides
       - '{"0":{"max_num_seqs":8,"gpu_memory_utilization":0.06},"1":{"max_num_seqs":8,"gpu_memory_utilization":0.04}}'
 
-# Fields
-#
-#   id              local/<id> is both the LiteLLM name and vLLM's served name
-#   hf_repo         Hugging Face repository the node downloads
-#   dir             = id            checkpoint directory under the node's models_root
-#   port            host port of the first instance on a node (required)
-#   runner          generate        generate | pooling | transcription | image | speech
-#                                   (image and speech run on vllm-omni)
-#   api             from runner     chat, embedding, rerank, transcription, image, speech
-#   edits           false           image model that edits an input picture
-#   max_len         native context  default --max-model-len
-#   gpu_util        sized           default --gpu-memory-utilization (vLLM runners):
-#                                   a number, or by card class {gb10: .., default: ..};
-#                                   a class not named is sized from the estimate
-#   tensor_parallel 1               default --tensor-parallel-size
-#   concurrent_sessions 4           full-length sessions the KV estimate assumes
-#   weight          measured        resident weight size for the estimate
-#   activation      10 GiB (2 GiB pooling, capped at 12% of the card)
-#   gpu_classes     any             card classes that can serve it
-#   arches          any             amd64 | arm64
-#   start_period    300             seconds the health check waits after a start
-#   args            none            the model's own vLLM flags
-#   args_by_class   none            flags by card class (gb10, rtx5090, pro5000,
-#                                   pro6000, default)
-#   env             none            container environment
-#
-# LiteLLM registration (gen-litellm-config.sh):
-#
-#   openrouter      none            OpenRouter twin, registered under its own slug
-#                                   and named in local/<id>'s
-#                                   model_info.kloudllm_openrouter_twin
-#   timeout         LiteLLM default request timeout in seconds
-#   max_inflight    256             requests running per instance before the
-#                                   gate answers 429 local_saturated
-#   presence_penalty none           default on the deployment
-#   temperature     none            default on the deployment (a request's own wins)
-#
-# A server in VLLM_ENDPOINTS whose model is not listed here registers as chat.
+# A VLLM_ENDPOINTS server whose model is not listed here registers as chat.

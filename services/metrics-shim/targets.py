@@ -49,11 +49,7 @@ def _images(raw: str) -> list[tuple[str, str]]:
 
 
 def discover(env: dict[str, str]) -> list[Target]:
-    """Every model server and GPU node the settings name, once each.
-
-    GPU nodes: hosts of the model endpoints plus NODE_HOSTS (nodes.yaml, held
-    nodes included), each with its gpu-exporter.
-    """
+    """Every model server and GPU node (endpoint hosts plus NODE_HOSTS), once each."""
     found: dict[str, Target] = {}
     hosts: list[str] = []
 
@@ -93,11 +89,7 @@ def _quote(value: str) -> str:
 
 
 def image_text(model: str, metrics: str | None) -> str:
-    """vLLM-named series for one vllm-omni server.
-
-    Request count and total time of the image route only; its buckets stop at
-    1 s, too short for an image, so they are dropped.
-    """
+    """A vllm-omni server's image-route count and total time as vLLM series; buckets (max 1 s) dropped."""
     label = f'model_name="{_quote(model)}"'
     lines = []
     for line in (metrics or "").splitlines():

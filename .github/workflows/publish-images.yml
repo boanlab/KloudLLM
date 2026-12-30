@@ -1,6 +1,6 @@
 name: Publish images
 
-# Images this project owns, pushed to Docker Hub (vLLM is built on the nodes).
+# Project images to Docker Hub
 #
 #   push to main   images whose service directory changed
 #   tag v*         all, as a release set

@@ -1,7 +1,4 @@
-"""Models from LiteLLM's generated config, one per name (deployments folded).
-
-Only server URLs leave `litellm_params`, for the status poller.
-"""
+"""Models from the generated LiteLLM config, one per name."""
 
 from __future__ import annotations
 
@@ -16,7 +13,7 @@ import yaml
 
 log = logging.getLogger("portal.catalog")
 
-#: Kind → (label, route); OpenRouter image/audio models route to chat
+#: Kind → (label, route)
 KINDS: dict[str, tuple[str, str]] = {
     "chat": ("채팅", "/v1/chat/completions"),
     "embedding": ("임베딩", "/v1/embeddings"),
@@ -50,9 +47,10 @@ class Model:
     price_in: float = 0.0  # USD per 1M input tokens
     price_out: float = 0.0  # USD per 1M output tokens
     price_request: float = 0.0  # USD per request
-    twin: str | None = None  # local model → its OpenRouter twin
-    twin_of: str | None = None  # OpenRouter twin → its local model
-    cap: int | None = None  # per-server requests before 429
+    price_char: float = 0.0  # USD per 1M input characters (speech)
+    twin: str | None = None  # OpenRouter twin
+    twin_of: str | None = None  # local original
+    cap: int | None = None  # per-server in-flight limit
     engine: str | None = None
     kv_cache: str | None = None
     hf_repo: str | None = None
@@ -64,21 +62,23 @@ class Model:
 
     @property
     def free(self) -> bool:
-        return self.local or not (self.price_in or self.price_out or self.price_request)
+        return self.local or not (self.price_in or self.price_out or self.price_request
+                                  or self.price_char)
 
     @property
     def gated(self) -> bool:
-        """Under the concurrency gate: local chat models."""
+        """Local chat model under the concurrency gate."""
         return self.local and self.kind == "chat"
 
     def public(self) -> dict:
-        """/portal/api/models view: everything but the servers."""
+        """Public view without servers."""
         return {
             "name": self.name, "local": self.local, "kind": self.kind,
             "kind_label": self.kind_label, "route": self.route, "provider": self.provider,
             "context": self.context, "tools": self.tools, "vision": self.vision,
             "reasoning": self.reasoning, "price_in": self.price_in, "price_out": self.price_out,
-            "price_request": self.price_request, "free": self.free, "twin": self.twin,
+            "price_request": self.price_request, "price_char": self.price_char,
+            "free": self.free, "twin": self.twin,
             "twin_of": self.twin_of, "replicas": len(self.servers) if self.local else None,
             "engine": self.engine, "kv_cache": self.kv_cache, "hf_repo": self.hf_repo,
         }
@@ -93,12 +93,14 @@ def _kind(info: dict, local: bool) -> str:
     kind = _MODE_KIND.get(info.get("mode") or "", "chat")
     if kind == "image" and info.get("kloudllm_edits_images"):
         return "image-edit"
-    if not local and kind == "tts":
+    if not local and kind == "tts" and not info.get("kloudllm_speech_endpoint"):
         return "audio"
     return kind
 
 
-def _route(kind: str, local: bool) -> str:
+def _route(kind: str, local: bool, images_api: bool = False) -> str:
+    if not local and kind == "image" and images_api:
+        return KINDS["image"][1]
     if not local and kind in ("image", "image-edit", "audio"):
         return "/v1/chat/completions"
     return KINDS[kind][1]
@@ -119,7 +121,7 @@ def _hf_repos(path: Path | None) -> dict[str, str]:
 
 
 def cap_overrides(env: str | None = None) -> dict[str, int]:
-    """CONCURRENCY_GATE_CAPS ({"local/<model>": n}, 0 = no gate), as the gate reads it."""
+    """CONCURRENCY_GATE_CAPS overrides (0 = no gate)."""
     env = os.environ.get("CONCURRENCY_GATE_CAPS") if env is None else env
     if not env:
         return {}
@@ -132,7 +134,7 @@ def cap_overrides(env: str | None = None) -> dict[str, int]:
 
 def parse(config: dict, hf_repos: dict[str, str] | None = None,
           caps: dict[str, int] | None = None) -> list[Model]:
-    """Models in config order, one per name; ``caps`` over the declared caps."""
+    """Models in config order, one per name."""
     hf_repos = hf_repos or {}
     caps = caps or {}
     models: dict[str, Model] = {}
@@ -148,7 +150,7 @@ def parse(config: dict, hf_repos: dict[str, str] | None = None,
             kind = _kind(info, local)
             efforts = info.get("kloudllm_reasoning_efforts") or []
             model = Model(
-                name=name, local=local, kind=kind, route=_route(kind, local),
+                name=name, local=local, kind=kind, route=_route(kind, local, bool(info.get("kloudllm_images_api"))),
                 provider="KloudLLM" if local else name.split("/", 1)[0],
                 context=info.get("max_input_tokens"),
                 tools=bool(info.get("supports_function_calling")),
@@ -156,7 +158,9 @@ def parse(config: dict, hf_repos: dict[str, str] | None = None,
                 reasoning=[str(e) for e in efforts],
                 price_in=_per_million(info.get("input_cost_per_token")),
                 price_out=_per_million(info.get("output_cost_per_token")),
-                price_request=float(info.get("output_cost_per_request") or 0),
+                price_request=float(info.get("output_cost_per_request")
+                                    or info.get("output_cost_per_image") or 0),
+                price_char=_per_million(info.get("input_cost_per_character")),
                 twin=info.get("kloudllm_openrouter_twin"),
                 cap=caps.get(name, info.get("kloudllm_max_inflight")),
                 engine=info.get("kloudllm_engine"),
@@ -175,7 +179,7 @@ def parse(config: dict, hf_repos: dict[str, str] | None = None,
 
 
 class Catalog:
-    """The parsed config, re-read when the file changes."""
+    """Parsed config, reloaded on file change."""
 
     def __init__(self, config_path: str | os.PathLike, catalog_path: str | os.PathLike | None = None):
         self.config_path = Path(config_path)
@@ -197,7 +201,7 @@ class Catalog:
             try:
                 config = yaml.safe_load(self.config_path.read_text()) or {}
             except (OSError, yaml.YAMLError) as e:
-                # not cached: a later chmod or rewrite is picked up
+                # stamp kept: retried next call
                 log.warning("cannot read %s: %s", self.config_path, e)
                 return self._models
             self._models = parse(config, _hf_repos(self.catalog_path), cap_overrides())

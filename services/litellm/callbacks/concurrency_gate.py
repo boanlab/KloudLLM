@@ -1,25 +1,7 @@
-"""Concurrency gate: 429 local_saturated when a local chat model is full.
+"""Concurrency gate: 429 local_saturated while every server of a local chat model is full.
 
-LiteLLM queues on a busy vLLM instead of failing, so clients would only find
-out by timing out. A daemon thread polls each local/* chat model's vLLM
-/metrics every CONCURRENCY_GATE_TTL seconds; a model is saturated when every
-reachable server has running >= cap or anything waiting. The pre-call hook then
-refuses with:
-
-    X-KloudLLM-Error: local_saturated
-    Retry-After: <s>
-    {"error": {"type": "local_saturated", "code": "429", "param": "model",
-               "message": "local/<id> is at capacity"}}
-
-The type and header distinguish it from LiteLLM's own rate-limit 429s; clients
-may retry on the twin in model_info.kloudllm_openrouter_twin.
-
-Gated models: local/* deployments on hosted_vllm/ with an api_base in
-/app/config.yaml, embedding and rerank excluded. Cap: model_info
-kloudllm_max_inflight per server, else DEFAULT_CAP. Overrides:
-CONCURRENCY_GATE_CAPS ({"local/<model>": <int>}, 0 disables),
-CONCURRENCY_GATE_FORCE (CSV of models refused as if saturated).
-Unscrapable servers are ignored; with none reachable the request passes.
+vLLM /metrics polled every CONCURRENCY_GATE_TTL s; cap from model_info.kloudllm_max_inflight
+or CONCURRENCY_GATE_CAPS; CONCURRENCY_GATE_FORCE refuses models outright.
 """
 from __future__ import annotations
 
@@ -125,12 +107,7 @@ def _scrape(url: str) -> tuple:
 
 
 class LocalSaturatedError(Exception):
-    """A saturated local model's 429.
-
-    LiteLLM renders pre-call hook exceptions from their attributes: status_code
-    (also written to error.code), type and param into the body, headers into
-    the response.
-    """
+    """429 rendered by LiteLLM from status_code, type, param and headers."""
 
     def __init__(self, model: str) -> None:
         self.message = f"{model} is at capacity"
@@ -187,7 +164,7 @@ class ConcurrencyGate(CustomLogger):
                 if debug:
                     log.warning("gate poll %s: no server reachable", model)
                 continue
-            # All replicas full: least-busy routing uses any free one
+            # Saturated only when no replica is free
             sat = all(running >= g["cap"] or waiting > 0 for running, waiting in samples)
             prev = self._saturated.get(model, False)
             self._saturated[model] = sat
@@ -221,7 +198,7 @@ class ConcurrencyGate(CustomLogger):
 
 gate_instance = ConcurrencyGate()
 
-# Self-registration when the config only imports the module
+# Self-registration for configs that only import the module
 try:
     import litellm as _litellm
     if gate_instance not in _litellm.callbacks:

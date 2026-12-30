@@ -15,10 +15,10 @@ from kloudllm.inventory import node_ids_for_hosts
 DEFAULT_REMOTE_DIR = "KloudLLM"
 DEFAULT_MODELS_ROOT = "/var/lib/vllm/models"
 
-#: Compose project of the model containers on a node, and of the live dry-run
+#: Compose projects: node and live dry-run
 NODE_PROJECT = "kloudllm-node"
 CHECK_PROJECT = "kloudllm-check"
-#: Container name prefix of every model container this project runs
+#: Model container name prefix
 CONTAINER_PREFIX = "kloudllm-"
 
 _NAME = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
@@ -57,15 +57,15 @@ class Instance:
 class Node:
     id: str
     host: str
-    #: Address LiteLLM and the metrics shim call; the SSH host without user@ by default
+    #: Gateway-facing address; SSH host without user@ by default
     address: str
     instances: tuple[Instance, ...] = ()
     #: Card class; "" until probed
     gpu_class: str = ""
-    #: For the offline estimate: cards and memory per card
+    #: Offline estimate: card count and per-card memory
     card_count: int = 0
     card_memory: int = 0
-    #: Listed for metrics and inventory only: nothing is checked, started or stopped
+    #: Metrics only; never checked, started or stopped
     hold: bool = False
     gpu_exporter: bool = True
     remote_dir: str = DEFAULT_REMOTE_DIR
@@ -150,7 +150,7 @@ _LOOPBACK = re.compile(r"^(localhost|127\.\d+\.\d+\.\d+|::1|\[::1\])$", re.IGNOR
 
 
 def _address(host: str, n: dict) -> str:
-    """Where the gateway containers reach the node; loopback would be their own."""
+    """Gateway-facing address; loopback refused."""
     address = str(n.get("address") or host.rpartition("@")[2]).strip()
     if _LOOPBACK.match(address):
         raise ValueError(f"nodes.yaml: {host}: address {address!r} is loopback, which inside "
@@ -160,10 +160,7 @@ def _address(host: str, n: dict) -> str:
 
 
 def _remote_dir(host: str, value: str) -> str:
-    """Checkout on the node, relative to the SSH user's home or absolute; rsync --delete target.
-
-    Refused: empty, ``~``, ``..``, the home itself, and an absolute path of one
-    level (``/opt``) or a home directory (``/home/<user>``)."""
+    """Node checkout dir (rsync --delete target); shallow and home paths refused."""
     parts = Path(value).parts
     shallow = value.startswith("/") and (
         len(parts) < 3 or (parts[1] == "home" and len(parts) == 3))
@@ -175,11 +172,7 @@ def _remote_dir(host: str, value: str) -> str:
 
 
 def load(path: Path | str, catalog: dict[str, ModelSpec]) -> Cluster:
-    """Read nodes.yaml against the catalogue.
-
-    Raises:
-        ValueError: a malformed node or instance.
-    """
+    """nodes.yaml parsed against the catalogue."""
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
     if not isinstance(data, dict):
         raise ValueError("nodes.yaml: expected `defaults:` and `nodes:` at the top")

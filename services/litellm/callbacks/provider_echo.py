@@ -1,9 +1,6 @@
-"""Provider echo: keep OpenRouter's `provider` field in streamed chunks.
+"""Provider echo: OpenRouter's `provider` field kept in streamed chunks.
 
-LiteLLM's OpenRouter stream parser rebuilds each chunk and drops the field
-(non-streaming responses keep it); this patches the parser to carry it over.
-Applied at callback construction in every worker; skipped with a warning if
-LiteLLM's internals move.
+Patch on LiteLLM's OpenRouter stream parser, which drops it; skipped with a warning when absent.
 """
 from __future__ import annotations
 
@@ -46,8 +43,6 @@ def apply() -> bool:
 
 
 class ProviderEcho(CustomLogger):
-    """Applies the patch when the callback is constructed."""
-
     def __init__(self) -> None:
         super().__init__()
         apply()

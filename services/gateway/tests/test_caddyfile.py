@@ -1,8 +1,4 @@
-"""Static checks on the gateway's routes and the /metrics key.
-
-The behaviour itself (401 without the key, header stripped upstream) is
-checked against a running Caddy; these keep the file from drifting.
-"""
+"""Static checks on the gateway's routes and the /metrics key."""
 
 from __future__ import annotations
 

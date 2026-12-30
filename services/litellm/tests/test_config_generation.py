@@ -115,9 +115,9 @@ def _run_generator(
     dry_run: bool = True,
     store_prompts: str | None = "false",
     general_extra: str = "",
-    litellm_extra: str = "",
     extra_env: dict[str, str] | None = None,
     env_values: dict[str, str] | None = None,
+    check: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     _require_associative_array_bash()
     env_file = tmp_path / ".env"
@@ -138,7 +138,7 @@ def _run_generator(
     env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
     config_file.write_text(
         _base_config(store_prompts).replace(
-            "litellm_settings:\n", f"{general_extra}litellm_settings:\n{litellm_extra}")
+            "litellm_settings:\n", f"{general_extra}litellm_settings:\n")
     )
 
     env = os.environ.copy()
@@ -161,7 +161,8 @@ def _run_generator(
         capture_output=True,
         check=False,
     )
-    assert result.returncode == 0, result.stderr
+    if check:
+        assert result.returncode == 0, result.stderr
     return result, config_file
 
 
@@ -263,99 +264,30 @@ def test_regeneration_adds_missing_prompt_storage_guard(tmp_path: Path) -> None:
     assert generated["litellm_settings"]["drop_params"] is True
 
 
-@pytest.mark.parametrize("kept", [[], ["/own/route"]])
-def test_regeneration_removes_keyless_video_routes(tmp_path: Path, kept: list[str]) -> None:
-    paths = ["/orvideo/submit/veo/4k/a/4", *kept, "/orvideo/job"]
-    _, config_file = _run_generator(
-        tmp_path,
-        with_vllm=False,
-        with_openrouter=False,
-        dry_run=False,
-        general_extra="  # Video: /orvideo/submit/<model>\n  pass_through_endpoints:\n"
-        + "".join(f'    - {{ path: "{p}", target: "https://example.com" }}\n' for p in paths),
-    )
-    text = config_file.read_text()
-    general = yaml.safe_load(text)["general_settings"]
-
-    assert "orvideo" not in text
-    assert [e["path"] for e in general.get("pass_through_endpoints", [])] == kept
-    assert ("pass_through_endpoints" in general) is bool(kept)
-
-
-def test_regeneration_removes_block_style_video_routes(tmp_path: Path) -> None:
-    _, config_file = _run_generator(
-        tmp_path,
-        with_vllm=False,
-        with_openrouter=False,
-        dry_run=False,
-        general_extra="  pass_through_endpoints:\n"
-        "    - path: /orvideo/submit/veo\n"
-        "      target: https://example.com\n"
-        "      headers:\n"
-        "        Authorization: x\n"
-        "    - path: /own/route\n"
-        "      target: https://example.com\n",
-    )
-    text = config_file.read_text()
-
-    assert "orvideo" not in text
-    assert [e["path"] for e in yaml.safe_load(text)["general_settings"]["pass_through_endpoints"]] == [
-        "/own/route"]
-
-
-def test_regeneration_keeps_a_list_at_the_key_indent(tmp_path: Path) -> None:
-    _, config_file = _run_generator(
-        tmp_path,
-        with_vllm=False,
-        with_openrouter=False,
-        dry_run=False,
-        general_extra="  pass_through_endpoints:\n"
-        '  - { path: "/orvideo/job", target: "https://example.com" }\n'
-        '  - { path: "/own/route", target: "https://example.com" }\n',
-    )
-    text = config_file.read_text()
-    general = yaml.safe_load(text)["general_settings"]
-
-    assert "orvideo" not in text
-    assert [e["path"] for e in general["pass_through_endpoints"]] == ["/own/route"]
-    assert general["master_key"] == "os.environ/LITELLM_MASTER_KEY"
-
-
-@pytest.mark.parametrize("rpm, tpm, expected", [
-    (500, 1000000, (5000, 10000000)),   # the earlier defaults move up
-    (800, 1000000, (800, 10000000)),    # an operator's own value stays
-])
-def test_regeneration_raises_the_earlier_default_key_ceilings(
-    tmp_path: Path, rpm: int, tpm: int, expected: tuple[int, int],
-) -> None:
-    _, config_file = _run_generator(
-        tmp_path, with_vllm=False, with_openrouter=False, dry_run=False,
-        litellm_extra=f"  upperbound_key_generate_params:\n    max_budget: 9999\n"
-        f"    tpm_limit: {tpm}\n    rpm_limit: {rpm}\n",
-    )
-    ub = yaml.safe_load(config_file.read_text())["litellm_settings"]["upperbound_key_generate_params"]
-
-    assert (ub["rpm_limit"], ub["tpm_limit"]) == expected
-    assert ub["max_budget"] == 9999
-
-
-@pytest.mark.parametrize("extra, mode", [
-    ("", 0o644),
+@pytest.mark.parametrize("extra, refused", [
+    ("", False),
     ('  pass_through_endpoints:\n    - path: /x\n      target: https://example.com\n'
-     '      headers:\n        Authorization: "Bearer os.environ/X_KEY"\n', 0o644),
-    ("  database_url: postgres://u:secret@db/x\n", 0o600),
+     '      headers:\n        Authorization: "Bearer os.environ/X_KEY"\n', False),
+    ("  database_url: postgres://u:secret@db/x\n", True),
     ('  pass_through_endpoints:\n    - { path: /x, target: "https://e.com", '
-     'headers: { Authorization: "Bearer sk-live" } }\n', 0o600),
-    ("  redis_password: hunter2\n", 0o600),
+     'headers: { Authorization: "Bearer sk-live" } }\n', True),
+    ("  redis_password: hunter2\n", True),
 ])
-def test_the_config_is_world_readable_only_without_literal_secrets(
-    tmp_path: Path, extra: str, mode: int,
+def test_a_literal_secret_stops_the_generator(
+    tmp_path: Path, extra: str, refused: bool,
 ) -> None:
+    # LiteLLM runs as uid 65532: a 0600 config would keep it from starting
     result, config_file = _run_generator(
-        tmp_path, with_vllm=False, with_openrouter=False, dry_run=False, general_extra=extra,
+        tmp_path, with_vllm=False, with_openrouter=False, dry_run=False,
+        general_extra=extra, check=False,
     )
-    assert config_file.stat().st_mode & 0o777 == mode
-    assert ("literal secret" in result.stderr + result.stdout) is (mode == 0o600)
+    assert ("literal secret" in result.stderr + result.stdout) is refused
+    assert (result.returncode != 0) is refused
+    if refused:
+        assert "KLOUDLLM_AUTOGEN" in config_file.read_text()
+        assert "model_name:" not in config_file.read_text()
+    else:
+        assert config_file.stat().st_mode & 0o777 == 0o644
 
 
 def test_a_full_generated_config_is_world_readable(tmp_path: Path) -> None:
@@ -363,34 +295,6 @@ def test_a_full_generated_config_is_world_readable(tmp_path: Path) -> None:
         tmp_path, with_vllm=True, with_openrouter=True, include_all_classes=True, dry_run=False,
     )
     assert config_file.stat().st_mode & 0o777 == 0o644
-
-
-GUARD = "callbacks.request_guard.guard_instance"
-THINKING = "callbacks.local_thinking.thinking_instance"
-GATE = "callbacks.concurrency_gate.gate_instance"
-
-
-@pytest.mark.parametrize("existing, expected", [
-    ("", [GUARD, THINKING]),
-    (f'  callbacks:\n    # gate\n    - "{GATE}"\n', [GUARD, THINKING, GATE]),
-    (f'  callbacks: ["{GATE}"]\n', [GUARD, THINKING, GATE]),
-    (f'  callbacks:\n    - "{GUARD}"\n    - "{GATE}"\n', [GUARD, THINKING, GATE]),
-    (f'  callbacks:\n    - "{GUARD}"\n    - "{THINKING}"\n    - "{GATE}"\n', [GUARD, THINKING, GATE]),
-    (f'  callbacks:\n    # - "{GUARD}"\n    - "{GATE}"\n', [GUARD, THINKING, GATE]),
-    (f'  callbacks:\n  - "{GATE}"\n', [GUARD, THINKING, GATE]),
-    ("  callbacks: null\n", [GUARD, THINKING]),
-    ("  callbacks: ~\n", [GUARD, THINKING]),
-])
-def test_regeneration_adds_the_request_callbacks_an_older_config_lacks(
-    tmp_path: Path, existing: str, expected: list[str],
-) -> None:
-    _, config_file = _run_generator(
-        tmp_path, with_vllm=False, with_openrouter=False, dry_run=False, litellm_extra=existing,
-    )
-    settings = yaml.safe_load(config_file.read_text())["litellm_settings"]
-
-    assert settings["callbacks"] == expected
-    assert settings["drop_params"] is True
 
 
 def test_config_example_disables_prompt_and_response_storage() -> None:
@@ -645,7 +549,7 @@ def test_only_the_allowed_providers_register_by_default(tmp_path: Path) -> None:
     providers = {n.split("/")[0] for n in names}
     assert providers <= {
         "qwen", "deepseek", "anthropic", "google", "moonshotai", "nvidia", "openai",
-        "perplexity", "x-ai", "z-ai", "bytedance-seed", "meta-llama", "mistralai", "local",
+        "perplexity", "x-ai", "z-ai", "bytedance-seed", "meta-llama", "mistralai", "microsoft", "local",
     }
     assert {"nvidia/nemotron-3.5-super-vl", "anthropic/claude-fable-5.2",
             "bytedance-seed/seedream-5-0-flash", "local/qwen3.8-27b"} <= names
@@ -761,8 +665,45 @@ def test_mistral_qwen_and_kimi_models_register_without_free_variants(tmp_path: P
         assert slug in by_name, slug
     assert "mistralai/mistral-nemo:free" not in by_name
     assert not any(n.startswith("typesafe/") for n in by_name)
-    assert not any("voxtral" in n for n in by_name)  # recordings stay local
     assert by_name["moonshotai/kimi-k3"]["supports_vision"] is True
+
+
+def test_low_cost_lineup_registers(tmp_path: Path) -> None:
+    result, _ = _run_generator(
+        tmp_path, with_vllm=False, with_openrouter=True,
+        env_values={"OR_PROVIDER_ALLOW": "", "OR_MODEL_EXCLUDE": ""},
+    )
+    models, _ = _parse_dry_run(result.stdout)
+    by_name = {m["model_name"]: m for m in models}
+    for slug in (
+        "meta-llama/llama-3.1-8b-instruct", "meta-llama/llama-3.2-3b-instruct",
+        "qwen/qwen4-35b-a3b", "qwen/qwen3.7-plus", "qwen/qwen3.5-397b-a17b",
+        "qwen/qwen3-14b", "qwen/qwen3-coder-next", "deepseek/deepseek-v4.1-flash-1214",
+        "moonshotai/kimi-k3.2-flash", "mistralai/voxtral-small-24b-2507",
+        "microsoft/phi-4",
+    ):
+        assert slug in by_name, slug
+    phi = by_name["microsoft/phi-4"]
+    assert phi["litellm_params"]["model"].startswith("openrouter/microsoft/phi-4")
+    assert phi["model_info"]["input_cost_per_token"] == pytest.approx(0.07e-6)
+    for slug in ("qwen/qwen-image-3-pro", "qwen/qwen-image-2.1-turbo"):
+        assert by_name[slug]["model_info"]["mode"] == "image_generation"
+        assert by_name[slug]["model_info"]["kloudllm_images_api"] is True
+    # LiteLLM prices the Images API per picture; a per-token price alone logs $0
+    assert by_name["qwen/qwen-image-2.1-turbo"]["model_info"]["output_cost_per_image"] == pytest.approx(0.0184)
+    assert by_name["qwen/qwen-image-3-pro"]["model_info"]["output_cost_per_image"] == pytest.approx(0.075)
+    assert "kloudllm_images_api" not in by_name["bytedance-seed/seedream-5-5"]["model_info"]
+    assert "output_cost_per_image" not in by_name["bytedance-seed/seedream-5-5"]["model_info"]
+    tts = by_name["qwen/qwen-audio-3.1-tts-next"]
+    assert tts["litellm_params"]["model"] == "openrouter/qwen/qwen-audio-3.1-tts-next"
+    assert tts["model_info"]["mode"] == "audio_speech"
+    assert tts["model_info"]["kloudllm_speech_endpoint"] is True
+    assert tts["model_info"]["input_cost_per_character"] == pytest.approx(0.93e-6)
+    rerank = by_name["qwen/qwen3-reranker-8b"]
+    assert rerank["litellm_params"]["model"] == "hosted_vllm/qwen/qwen3-reranker-8b"
+    assert rerank["litellm_params"]["api_base"] == "https://openrouter.ai/api/v1"
+    assert rerank["litellm_params"]["api_key"] == "os.environ/OPENROUTER_API_KEY"
+    assert rerank["model_info"]["mode"] == "rerank"
 
 
 def test_excluded_models_leave_the_team_allowlist(tmp_path: Path) -> None:

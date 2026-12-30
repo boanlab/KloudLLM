@@ -47,6 +47,18 @@ CONFIG = {
         {"model_name": "google/lyria-3-clip-preview",
          "litellm_params": {"model": "openrouter/google/lyria-3-clip-preview", "api_key": "os.environ/OPENROUTER_API_KEY"},
          "model_info": {"mode": "audio_speech", "output_cost_per_request": 0.04}},
+        {"model_name": "qwen/qwen-audio-3.1-tts-next",
+         "litellm_params": {"model": "openrouter/qwen/qwen-audio-3.1-tts-next", "api_key": "os.environ/OPENROUTER_API_KEY"},
+         "model_info": {"mode": "audio_speech", "kloudllm_speech_endpoint": True,
+                        "input_cost_per_character": 9.3e-7}},
+        {"model_name": "qwen/qwen-image-3-pro",
+         "litellm_params": {"model": "openrouter/qwen/qwen-image-3-pro", "api_key": "os.environ/OPENROUTER_API_KEY"},
+         "model_info": {"mode": "image_generation", "kloudllm_images_api": True,
+                        "output_cost_per_token": 9.58e-6, "output_cost_per_image": 0.075}},
+        {"model_name": "qwen/qwen3-reranker-8b",
+         "litellm_params": {"model": "hosted_vllm/qwen/qwen3-reranker-8b",
+                            "api_base": "https://openrouter.ai/api/v1", "api_key": "os.environ/OPENROUTER_API_KEY"},
+         "model_info": {"mode": "rerank", "input_cost_per_token": 2e-7}},
     ],
 }
 
@@ -71,10 +83,18 @@ def test_kinds_routes_and_prices() -> None:
     assert models["local/whisper-large-v3"].kind == "stt"
     edit = models["local/qwen-image-edit-2511"]
     assert (edit.kind, edit.route) == ("image-edit", "/v1/images/edits")
-    # OpenRouter image and audio models are chat-shaped
+    # OpenRouter image/audio via chat
     assert models["google/gemini-3-pro-image"].route == "/v1/chat/completions"
     assert models["google/lyria-3-clip-preview"].kind == "audio"
     assert models["google/lyria-3-clip-preview"].price_request == 0.04
+    # OpenRouter Images-API models
+    assert models["qwen/qwen-image-3-pro"].route == "/v1/images/generations"
+    assert models["qwen/qwen-image-3-pro"].price_request == 0.075
+    # OpenRouter speech, rerank
+    tts = models["qwen/qwen-audio-3.1-tts-next"]
+    assert (tts.kind, tts.route, tts.price_char, tts.free) == ("tts", "/v1/audio/speech", 0.93, False)
+    rerank = models["qwen/qwen3-reranker-8b"]
+    assert (rerank.kind, rerank.route, rerank.local, rerank.servers) == ("rerank", "/v1/rerank", False, [])
     remote = models["qwen/qwen3.8-27b"]
     assert (remote.price_in, remote.price_out, remote.free, remote.provider) == (0.42, 3.0, False, "qwen")
 
@@ -93,7 +113,7 @@ def test_the_catalog_rereads_a_changed_file(tmp_path: Path) -> None:
     path.write_text(yaml.safe_dump(CONFIG))
     import os
     os.utime(path, (1, 2))
-    assert len(cat.models()) == 7
+    assert len(cat.models()) == len(CONFIG["model_list"]) - 1
     assert Catalog(tmp_path / "missing.yaml").models() == []
 
 
@@ -102,7 +122,7 @@ def test_an_unreadable_config_is_read_once_it_appears(tmp_path: Path) -> None:
     cat = Catalog(path)
     assert cat.models() == []
     path.write_text(yaml.safe_dump(CONFIG))
-    assert len(cat.models()) == 7
+    assert len(cat.models()) == len(CONFIG["model_list"]) - 1
 
 
 VLLM = lambda running, waiting, kv=0.1: (  # noqa: E731
@@ -117,8 +137,8 @@ VLLM = lambda running, waiting, kv=0.1: (  # noqa: E731
         ([VLLM(0, 0), VLLM(1, 0)], "ok"),
         ([VLLM(3, 0), VLLM(0, 0)], "busy"),          # 3 of 4 is 75 %
         ([VLLM(0, 0, 0.95), VLLM(0, 0)], "busy"),    # KV cache nearly full
-        ([VLLM(4, 0), VLLM(1, 2)], "saturated"),     # the gate's rule: every server full or queueing
-        ([VLLM(4, 0), None], "saturated"),           # a server that does not answer is left out
+        ([VLLM(4, 0), VLLM(1, 2)], "saturated"),     # every server full or queueing
+        ([VLLM(4, 0), None], "saturated"),           # silent server ignored
         ([None, None], "down"),
     ],
 )
@@ -187,7 +207,7 @@ def test_the_poller_joins_servers_to_targets_and_caches() -> None:
                            "models": ["local/qwen3.8-27b"]}]
     n = len(calls)
     asyncio.run(poller.snapshot(models))
-    assert len(calls) == n  # within the TTL: no new scrape
+    assert len(calls) == n  # cached within TTL
 
 
 def test_without_the_target_list_local_state_is_unknown_not_down() -> None:
@@ -248,7 +268,7 @@ def client(tmp_path: Path, monkeypatch):
 
     from fastapi.testclient import TestClient
 
-    # By path: metrics-shim has an app.py too
+    # by path: metrics-shim also has app.py
     spec = importlib.util.spec_from_file_location("kloudllm_portal_app", ROOT / "app.py")
     portal = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(portal)

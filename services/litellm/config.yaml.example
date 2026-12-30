@@ -42,9 +42,7 @@ litellm_settings:
   # Default per-user budget when the UI sets none; all of a user's keys share it
   max_internal_user_budget: 25
   internal_user_budget_duration: "1mo"
-  # Ceilings for key creation; a key without its own limits gets these.
-  # An app key carries its team's limits, so an app --rpm/--tpm above them
-  # needs these raised
+  # Key-creation ceilings; also cap an app key's team limits
   upperbound_key_generate_params:
     max_budget: 9999
     tpm_limit: 10000000

@@ -15,11 +15,10 @@ from kloudllm.catalog import MAX_GPU_UTIL, MIN_GPU_UTIL, ModelSpec
 from kloudllm.kv_model import ADMISSION_MARGIN, kv_bytes_per_token, sliding_bytes_per_sequence
 from kloudllm.types import GB, Dtype
 
-#: Runtime headroom for a generate runner: activation, CUDA-graph capture,
-#: hybrid conv state
+#: Generate-runner runtime headroom
 ACTIVATION_BYTES = 10 * GB
 
-#: Pooling runners capture no decode graphs and keep no per-sequence state
+#: Pooling-runner runtime headroom
 POOLING_ACTIVATION_BYTES = 2 * GB
 
 #: Activation ceiling as a fraction of the card
@@ -27,8 +26,7 @@ ACTIVATION_MAX_FRACTION: float = 0.12
 
 
 def kv_dtype(spec: ModelSpec, args: Optional[Sequence[str]] = None) -> Dtype:
-    """KV dtype from ``--kv-cache-dtype`` in the launch args (``spec.args`` when not given),
-    the last one winning as in vLLM; vLLM's default (model dtype) is BF16."""
+    """KV dtype from the last ``--kv-cache-dtype`` in ``args`` (default ``spec.args``); BF16 otherwise."""
     args = list(spec.args if args is None else args)
     dtype = Dtype.BF16
     for i, a in enumerate(args):
@@ -53,7 +51,7 @@ def kv_bytes(spec: ModelSpec, max_len: int, sessions: int,
 
 
 def activation_bytes(spec: ModelSpec, card_bytes: Optional[int] = None) -> int:
-    """Runtime headroom by runner, capped by card size; a declared ``activation`` as is."""
+    """Runtime headroom by runner, capped by card size."""
     if spec.activation_override is not None:
         return spec.activation_override
     base = POOLING_ACTIVATION_BYTES if spec.is_pooling else ACTIVATION_BYTES
@@ -73,7 +71,7 @@ def kv_shards(spec: ModelSpec, tp: int) -> int:
 
 def per_card_need(spec: ModelSpec, *, max_len: int, sessions: int, tp: int,
                   card_bytes: Optional[int] = None, args: Optional[Sequence[str]] = None) -> int:
-    """Bytes one card holds for this server (``args``: its launch args, for the KV dtype)."""
+    """Bytes one card holds for this server."""
     tp = max(1, tp)
     return (
         spec.weight_bytes // tp
@@ -83,7 +81,7 @@ def per_card_need(spec: ModelSpec, *, max_len: int, sessions: int, tp: int,
 
 
 def gpu_util_for(need: int, card_total: int) -> float:
-    """--gpu-memory-utilization holding ``need`` on a card of ``card_total``, rounded up."""
+    """--gpu-memory-utilization holding ``need``, rounded up."""
     if card_total <= 0:
         return MIN_GPU_UTIL
     stepped = math.ceil(need / card_total * 100) / 100

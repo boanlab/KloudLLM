@@ -1,12 +1,13 @@
 {% macro price(m) -%}
 {%- if m.local -%}<span class="free">무료</span>
 {%- elif m.price_request -%}${{ '%g' % m.price_request }}/건
+{%- elif m.price_char -%}${{ '%g' % m.price_char }} / 1M 글자
 {%- elif m.free -%}<span class="free">무료</span>
 {%- else -%}${{ '%g' % m.price_in }} / ${{ '%g' % m.price_out }}
 {%- endif -%}
 {%- endmacro %}
 {% macro ctx(n) -%}
-{#- decimal, as providers quote windows: 258,048 → 258K, 1,000,000 → 1M -#}
+{#- decimal units: 258,048 → 258K -#}
 {%- if not n -%}–
 {%- elif n >= 1000000 -%}{{ '%gM' % ((n / 1000000) | round(1)) }}
 {%- elif n >= 1000 -%}{{ '%dK' % ((n / 1000) | round) }}

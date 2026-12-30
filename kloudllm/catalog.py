@@ -14,17 +14,17 @@ from kloudllm.types import ModelMetadata
 #: vLLM runners; image and speech run on vllm-omni
 RUNNERS = ("generate", "pooling", "transcription", "image", "speech")
 
-#: Route LiteLLM registers the model under
+#: LiteLLM routes
 APIS = ("chat", "embedding", "rerank", "transcription", "image", "speech")
 _API_BY_RUNNER = {
     "generate": "chat", "pooling": "embedding", "transcription": "transcription",
     "image": "image", "speech": "speech",
 }
 
-#: Card classes (inventory._classify_gpu_name); "default" is the args_by_class fallback
+#: Card classes
 GPU_CLASSES = ("gb10", "rtx5090", "pro5000", "pro6000")
 
-#: In-flight cap per instance for a chat model that declares none
+#: Default in-flight cap per instance
 DEFAULT_MAX_INFLIGHT = 256
 
 #: Concurrent full-length sessions the KV estimate assumes
@@ -34,7 +34,7 @@ DEFAULT_CONCURRENT_SESSIONS = 4
 MAX_GPU_UTIL = 0.95
 MIN_GPU_UTIL = 0.05
 
-#: Health-check grace after a start, seconds
+#: Health-check grace period, seconds
 DEFAULT_START_PERIOD = 300
 
 _SIZE = re.compile(r"^\s*([\d.]+)\s*([KMGT]i?B)?\s*$", re.I)
@@ -80,11 +80,11 @@ class ModelSpec:
     runner: str = "generate"
     api: str = "chat"
     edits: bool = False
-    #: Default --max-model-len; 0 takes the checkpoint's native context
+    #: Default --max-model-len; 0 for native context
     max_len: int = 0
     #: Default --gpu-memory-utilization; None is sized
     gpu_util: Optional[float] = None
-    #: By card class ("default" for the rest), over ``gpu_util``
+    #: gpu_util by card class
     gpu_util_by_class: dict[str, float] = field(default_factory=dict)
     tensor_parallel: int = 1
     concurrent_sessions: int = DEFAULT_CONCURRENT_SESSIONS
@@ -110,7 +110,7 @@ class ModelSpec:
 
     @property
     def is_omni(self) -> bool:
-        """Served by vllm-omni and sized by weight and activation, with no KV cache."""
+        """Served by vllm-omni; no KV cache."""
         return self.runner in ("image", "speech")
 
     @property
@@ -141,7 +141,7 @@ class ModelSpec:
         return self.args_by_class.get(gpu_class, self.args_by_class.get("default", ()))
 
     def bind(self, metadata: ModelMetadata) -> "ModelSpec":
-        """Copy with the checkpoint's facts bound; max_len defaults to the native context."""
+        """Copy with checkpoint metadata; max_len defaults to native context."""
         max_len = self.max_len or (0 if self.is_omni else metadata.native_ctx)
         return replace(self, metadata=metadata, max_len=max_len)
 
@@ -219,11 +219,7 @@ def _spec_from_entry(entry: dict) -> ModelSpec:
 
 
 def load(path: Path | str) -> dict[str, ModelSpec]:
-    """Every catalogued model by id, in file order.
-
-    Raises:
-        ValueError: a malformed entry, or an id listed twice.
-    """
+    """Catalogued models by id, in file order."""
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
     out: dict[str, ModelSpec] = {}
     for entry in data.get("models") or []:

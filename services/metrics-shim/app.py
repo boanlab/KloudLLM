@@ -1,9 +1,6 @@
-"""Prometheus text of the GPU nodes, found from the model endpoint settings.
+"""Metrics shim: GPU-node Prometheus text behind the gateway's `/metrics/*`.
 
-Behind the gateway's `/metrics/*` (the metrics key is checked there):
-  /metrics/targets  → JSON list of targets: name, kind (vllm | gpu), node, url
-  /metrics/<name>   → that target's text; image servers in vLLM's series names
-A name is only ever one the settings produced: the request never picks an upstream.
+`/metrics/targets` lists targets; `/metrics/<name>` serves one, image servers as vLLM series.
 """
 
 from __future__ import annotations
@@ -22,12 +19,12 @@ from targets import Target, discover, image_text
 LOG = logging.getLogger("metrics-shim")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
 
-#: Below the portal's 3 s, so a dead server is a 502 here rather than a portal timeout
+#: Under the portal's 3 s timeout
 SCRAPE_TIMEOUT_SEC = float(os.getenv("SCRAPE_TIMEOUT_SEC", "2.5"))
-#: Cache lifetime of node hostnames from gpu-exporter; a failed lookup is retried sooner.
+#: Cache lifetime of gpu-exporter hostnames; shorter after a failed lookup
 HOSTNAME_TTL_SEC = 300.0
 HOSTNAME_RETRY_SEC = 30.0
-#: /metrics/targets never waits longer than this on a node's gpu-exporter.
+#: Wait limit of /metrics/targets per gpu-exporter
 HOSTNAME_TIMEOUT_SEC = 1.0
 
 TARGETS: dict[str, Target] = {t.name: t for t in discover(dict(os.environ))}
@@ -48,12 +45,7 @@ async def _get(client: httpx.AsyncClient, url: str) -> httpx.Response | None:
 
 
 def node_label(address: str) -> str:
-    """``node-<last octet>`` for an IPv4 address (also ``::ffff:``-mapped),
-    ``node-<last group>`` for IPv6, else the first hostname label.
-
-    A display label for the portal's node list, which needs no key, so it
-    carries no full address. /metrics/* is for the METRICS_KEY holder: target
-    names and ``url`` there do carry addresses."""
+    """Address-free label for the keyless portal: ``node-<last octet|group>`` or first hostname label."""
     address = address.strip("[]")
     if address.lower().startswith("::ffff:") and "." in address:
         address = address[7:]

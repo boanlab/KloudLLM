@@ -1,10 +1,6 @@
-"""GPU and node metrics of one GPU node, in the Prometheus text format.
+"""GPU node metrics in Prometheus text: `nvidia-smi` per request plus /proc.
 
-GET /metrics runs `nvidia-smi` once per request and reads /proc; standard
-library only. Served through the gateway's /metrics/gpu-* paths.
-
-Node MemTotal/MemAvailable exported too: on unified-memory GPUs (GB10)
-nvidia-smi reports memory as [N/A].
+Node memory included: unified-memory GPUs (GB10) report [N/A].
 """
 
 from __future__ import annotations

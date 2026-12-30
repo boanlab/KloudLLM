@@ -1,9 +1,6 @@
-"""Live state of local models and GPU nodes, scraped via metrics-shim (cached `ttl` s).
+"""Local model and GPU node state from metrics-shim, cached ``ttl`` s.
 
-States: ``down`` no server up; ``saturated`` every up server at cap or queueing
-(gated models only, the 429 case); ``busy`` waiting, 75 % of cap or KV 90 %;
-``ok`` otherwise. ``partial``: some servers down. ``unknown`` when metrics-shim
-gave no target list, so nothing can be said about any server.
+States: down, saturated (gated: every server full or queueing), busy, ok; unknown without targets.
 """
 
 from __future__ import annotations
@@ -89,7 +86,7 @@ def model_state(model: Model, servers: list[Server]) -> dict:
 
 
 def read_gpus(text: str) -> tuple[list[dict], dict]:
-    """Per-GPU rows and node memory from gpu-exporter's text."""
+    """Per-GPU rows and node memory."""
     gpus: dict[str, dict] = {}
     node: dict = {}
     names = {
@@ -184,7 +181,7 @@ class Poller:
                 target = by_url.get(url)
                 servers.append(read_server(text_of.get(target["name"]) if target else None))
             state = model_state(model, servers)
-            state["nodes"] = sorted({  # nodes whose server answers
+            state["nodes"] = sorted({  # answering nodes
                 by_url[url].get("node") for url, server in zip(model.servers, servers, strict=True)
                 if server.up and url in by_url and by_url[url].get("node")
             })
