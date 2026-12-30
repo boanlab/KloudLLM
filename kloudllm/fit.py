@@ -197,9 +197,10 @@ def evaluate(node: Node, capacity: Capacity, bound: dict[str, ModelSpec],
             floor = sizing.per_card_need(
                 spec, max_len=row.max_len, sessions=1, tp=inst.tensor_parallel,
                 card_bytes=capacity.card_total, args=launch_args(spec, inst, capacity.gpu_class))
-            if declared is not None and row.charge < floor:
+            if row.charge < floor:
+                held = f"gpu_util {declared:.2f}" if declared is not None else "the whole card"
                 row.problems.append(
-                    f"gpu_util {declared:.2f} holds {row.charge / GB:.1f} GiB; weights, activation and "
+                    f"{held} holds {row.charge / GB:.1f} GiB; weights, activation and "
                     f"one {row.max_len // 1024}K sequence need {floor / GB:.1f} GiB "
                     f"({sizing.gpu_util_for(floor, capacity.card_total):.2f}) — vLLM would not start")
             elif declared is not None and row.charge < row.need:

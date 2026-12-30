@@ -17,6 +17,9 @@
 #   logs [name]           follow logs
 #   status                instances, health, cards; gpu-exporter
 #   exporter up|down      the hardware metrics container alone
+#   firewall --allow <ip> [--ports 8000:9999] [--gateway-port <port>]
+#                         model and exporter ports reachable from <ip> only
+#                         (DOCKER-USER); --gateway-port on an orchestrator node
 #
 # Environment (shell, then the node's .env)
 #   VLLM_BASE_IMAGE   upstream vLLM image (recorded by install --image)
@@ -189,9 +192,14 @@ cmd_install() {
     cmd_exporter up || warn "gpu-exporter did not start — no hardware metrics for this node"
   fi
 
+  # GB10: weights stay in the page cache
+  if has_gb10 && sudo -n true 2>/dev/null; then
+    hdr "6. Host tuning (GB10)"
+    "${SCRIPT_DIR}/tune-host.sh" || warn "tune-host.sh failed — run it by hand"
+  fi
+
   hdr "Next"
-  echo "  ./scripts/node.sh download <id>...   weights (./scripts/node.sh models lists them)"
-  echo "  on the orchestrator: ./scripts/setup.sh nodes check && ./scripts/setup.sh nodes apply"
+  echo "  on the orchestrator: ./scripts/setup.sh deploy <model>..."
 }
 
 # ───────────────────────── download ─────────────────────────
@@ -291,6 +299,45 @@ cmd_status() {
   printf "  %-32s %s\n" gpu-exporter "$(docker inspect kloudllm-gpu-exporter --format '{{.State.Status}}' 2>/dev/null || echo missing)"
 }
 
+# DOCKER-USER rules, re-inserted in order: RETURN rules above the DROP
+cmd_firewall() {
+  local allow="" ports="8000:9999" gateway=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --allow) allow="${2:-}"; shift 2 ;;
+      --ports) ports="${2:-}"; shift 2 ;;
+      --gateway-port) gateway="${2:-}"; shift 2 ;;
+      *) err "firewall: unknown option $1"; exit 2 ;;
+    esac
+  done
+  [[ "$allow" =~ ^[0-9a-fA-F.:]+$ ]] || { err "firewall --allow <orchestrator IP>"; exit 2; }
+  [[ "$ports" =~ ^[0-9]+:[0-9]+$ ]] || { err "firewall --ports <first>:<last>"; exit 2; }
+  command -v iptables &>/dev/null || { err "iptables not found"; exit 1; }
+  sudo -n iptables -nL DOCKER-USER &>/dev/null \
+    || { err "no DOCKER-USER chain (Docker running?) or no passwordless sudo"; exit 1; }
+  local -a drop=(-p tcp ! -s "$allow" -m conntrack --ctorigdstport "$ports" --ctdir ORIGINAL -j DROP)
+  local -a subnets=(-s 172.16.0.0/12 -j RETURN)
+  local -a gw=(-p tcp -m conntrack --ctorigdstport "${gateway:-0}" --ctdir ORIGINAL -j RETURN)
+  local -a rule; local rule_line
+  # Existing KloudLLM rules removed first
+  while read -r rule_line; do
+    [[ -n "$rule_line" ]] || continue
+    read -r -a rule <<<"${rule_line#-A DOCKER-USER }"
+    sudo -n iptables -D DOCKER-USER "${rule[@]}"
+  done < <(sudo -n iptables -S DOCKER-USER | grep -- '--ctdir ORIGINAL\|-s 172.16.0.0/12 -j RETURN' || true)
+  sudo -n iptables -I DOCKER-USER "${drop[@]}"
+  if [[ -n "$gateway" ]]; then
+    sudo -n iptables -I DOCKER-USER "${subnets[@]}"
+    sudo -n iptables -I DOCKER-USER "${gw[@]}"
+  fi
+  ok "ports ${ports} reachable from ${allow} only${gateway:+ (gateway :${gateway} and Docker subnets open)}"
+  if command -v netfilter-persistent &>/dev/null; then
+    sudo -n netfilter-persistent save >/dev/null && ok "saved (netfilter-persistent)"
+  else
+    warn "not persistent across reboots: sudo apt install iptables-persistent (or rerun setup.sh nodes firewall)"
+  fi
+}
+
 [[ $# -eq 0 ]] && usage
 sub="$1"; shift
 case "$sub" in
@@ -303,6 +350,7 @@ case "$sub" in
   logs)      node_compose logs -f "$@" ;;
   status|ps) cmd_status ;;
   exporter)  cmd_exporter "$@" ;;
+  firewall)  cmd_firewall "$@" ;;
   -h|--help) usage 0 ;;
   *)         err "unknown command: $sub"; usage ;;
 esac

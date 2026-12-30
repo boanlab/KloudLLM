@@ -59,7 +59,7 @@ KV       = (bytes per token x max_len + sliding bytes per sequence)
 | Card charges above budget | `✗` | No; `apply` needs `--force` |
 | Wrong class or arch, missing cards, `max_len` above native | `✗` | No |
 | Weights missing (`apply`, `check --live`) | `✗` | No; plain `check` only notes it |
-| `gpu_util` below weights + activation + one sequence | `✗` | No; vLLM would not start |
+| Share (or 0.95) below weights + activation + one sequence | `✗` | No; vLLM would not start |
 | `gpu_util` below the estimate, above that floor | `·` | Yes; fewer concurrent sequences |
 | No `cards` on a multi-card node | `·` | Yes; takes card 0 up |
 

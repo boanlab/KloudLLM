@@ -72,7 +72,34 @@ Runners `image` and `speech` run on vllm-omni, the rest on vLLM.
 | `presence_penalty` | none | Deployment default; the request's value wins |
 | `temperature` | none | Deployment default; the request's value wins |
 
+## Deploying
+
+```bash
+./scripts/setup.sh deploy qwen3.8-27b bge-m3     # anywhere it fits
+./scripts/setup.sh deploy whisper-large-v3 --node 12
+./scripts/setup.sh undeploy bge-m3               # every node, or --node
+./scripts/setup.sh models                        # what runs where
+```
+
+`deploy`, per model:
+
+1. Probes every node not on `hold` (or the `--node` one) and charges the
+   model beside what is already there ([GPU memory](gpu-memory.md)).
+2. Picks the node, and on a multi-card node the card, with the most memory
+   left. Card class and architecture limits (`gpu_classes`, `arches`) apply.
+3. Only if the full context fits nowhere, halves `max_len` down to 8192
+   until it fits (KV-bearing models).
+4. Writes `nodes.yaml`, downloads the weights, applies the node, registers
+   the model with LiteLLM. A failed download restores `nodes.yaml`.
+
+A model already deployed is skipped; `--node` adds another copy there.
+`undeploy` stops the instances and unregisters them.
+
 ## nodes.yaml
+
+`setup.sh nodes add/remove`, `deploy` and `undeploy` write it (comments are
+not kept; the previous file is `nodes.yaml.bak`). Hand edits take effect with
+`nodes check` and `nodes apply`.
 
 ```yaml
 defaults:
@@ -141,9 +168,8 @@ vLLM instances run `kloudllm-vllm:local`, vllm-omni ones `VLLM_OMNI_IMAGE`.
 
 1. An entry in `kloudllm/models.yaml`: `id`, `hf_repo`, a free `port`,
    `runner`, `args` (vllm-omni also `weight`).
-2. The id in a node's `models` in `nodes.yaml`.
-3. `./scripts/setup.sh nodes download --node <id>`, `nodes check`
-   (`--live` to start it once), `nodes apply`.
+2. `./scripts/setup.sh deploy <id>`; `nodes check --live --node <n>`
+   starts it once and measures it first, if wanted.
 
 ## What LiteLLM registers
 

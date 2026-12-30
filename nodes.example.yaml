@@ -1,6 +1,6 @@
-# Which models run on which GPU node. Copy to nodes.yaml (untracked) and edit;
-# `./scripts/setup.sh nodes check` estimates whether it fits, `nodes apply`
-# brings the nodes to it. Model ids and their defaults: kloudllm/models.yaml.
+# Which models run on which GPU node. `setup.sh nodes add` and `deploy` write
+# nodes.yaml (untracked) for you; this shows the format for hand edits, which
+# `nodes check` and `nodes apply` take up. Fields: docs/models.md#nodesyaml
 
 defaults:
   # Repository path on each node, relative to the SSH user's home
@@ -54,16 +54,3 @@ nodes:
   # Listed for metrics only: nothing is checked, started or stopped here
   # - host: ops@10.0.0.14
   #   hold: true
-
-# Instance fields (all but id optional)
-#
-#   id                   model id from kloudllm/models.yaml
-#   name                 container kloudllm-<name>; = id (a second instance: <id>-2)
-#   port                 host port; the catalogue's (a second instance needs its own)
-#   cards                CUDA ordinals; unset takes cards 0..tensor_parallel-1
-#   max_len              --max-model-len; the catalogue's, else the native context
-#   gpu_util             --gpu-memory-utilization; the catalogue's, else the estimate
-#   tensor_parallel      --tensor-parallel-size; the catalogue's, else 1
-#   concurrent_sessions  full-length sessions the KV estimate assumes
-#   args                 extra vLLM flags, after the catalogue's
-#   env                  extra container environment
