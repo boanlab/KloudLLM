@@ -1,12 +1,6 @@
-"""A node's compose file, rendered from its checked instances.
-
-One service per instance (``kloudllm-<name>``) on ``VLLM_IMAGE`` or ``VLLM_OMNI_IMAGE``;
-images and keys come from the node's .env. Port 8000 inside, the instance port outside.
-"""
+"""Node compose file: one service per checked instance; images and keys from the node's .env."""
 
 from __future__ import annotations
-
-from typing import Optional
 
 import yaml
 
@@ -21,7 +15,7 @@ _LOGGING = {"driver": "json-file", "options": {"max-size": "50m", "max-file": "5
 
 
 def _literal(value: str) -> str:
-    """A value compose must not interpolate."""
+    """Escape ``$`` for compose."""
     return str(value).replace("$", "$$")
 
 
@@ -32,7 +26,7 @@ def _command(row: Row, gpu_class: str) -> list[str]:
         base = ["serve", "/model", "--omni", "--host", "0.0.0.0", "--port", str(CONTAINER_PORT),
                 "--served-model-name", spec.served_name]
         return base + [_literal(a) for a in own]
-    # image entrypoint is `vllm serve`; the model is its positional argument
+    # Entrypoint `vllm serve`; model as positional argument
     base = ["/model", "--served-model-name", spec.served_name,
             "--host", "0.0.0.0", "--port", str(CONTAINER_PORT)]
     if spec.is_pooling:
@@ -53,7 +47,7 @@ def _service(node: Node, row: Row, *, gpu_class: str, prefix: str, port_offset: 
         reservation["count"] = "all"
     env = {
         "HF_TOKEN": "${HF_TOKEN:-}",
-        # vLLM --api-key: required on /v1, not on /health or /metrics
+        # vLLM --api-key for /v1
         "VLLM_API_KEY": "${NODE_API_KEY:-}",
         "NVIDIA_VISIBLE_DEVICES": devices,
     }
@@ -83,14 +77,12 @@ def _service(node: Node, row: Row, *, gpu_class: str, prefix: str, port_offset: 
 
 
 def render(fit: NodeFit, *, project: str = NODE_PROJECT, prefix: str = CONTAINER_PREFIX,
-           port_offset: int = 0, only: Optional[set[str]] = None) -> str:
-    """Compose YAML for the node's instances (``only``: those names)."""
+           port_offset: int = 0) -> str:
+    """Compose YAML for the node's instances."""
     services = {}
-    # the class the check sized with: probed, else declared in nodes.yaml
+    # Probed class, else declared
     gpu_class = fit.capacity.gpu_class if fit.capacity else fit.node.gpu_class
     for row in fit.rows:
-        if only is not None and row.instance.name not in only:
-            continue
         if not row.instance.model.is_omni and (row.gpu_util is None or not row.max_len):
             raise ValueError(f"{row.instance.name}: no gpu_util or max_len — the check did not size it")
         services[row.instance.name] = _service(fit.node, row, gpu_class=gpu_class,

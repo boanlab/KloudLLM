@@ -1,4 +1,4 @@
-# Layer over the upstream vLLM image; BASE_IMAGE (digest of the pulled image) passed by `scripts/node.sh install`
+# Layer over the upstream vLLM image (BASE_IMAGE digest from `scripts/node.sh install`)
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 

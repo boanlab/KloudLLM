@@ -1,6 +1,4 @@
-"""Node probing over SSH: running containers, GPU class, count and memory per
-card, architecture, GPU memory held outside this project, checkpoints present.
-"""
+"""Node probing over SSH: containers, GPUs, architecture, checkpoints."""
 
 from __future__ import annotations
 
@@ -15,7 +13,7 @@ from kloudllm.types import GB, NodeSpec
 #: OS share on a unified-memory node
 _UNIFIED_RESERVE_BYTES: int = 12 * GB
 
-#: Container prefix of this project (nodes.CONTAINER_PREFIX)
+#: Same as nodes.CONTAINER_PREFIX
 MANAGED_PREFIX: str = "kloudllm-"
 
 
@@ -28,16 +26,16 @@ class NodeProbe:
     raw_errors: tuple[str, ...] = ()
 
 
-#: ssh's own exit status (connection or handshake failure)
+#: ssh's own failure exit status
 SSH_FAILED: int = 255
 
-#: Attempts per read-only command while ssh itself fails
+#: Attempts per command on SSH failure
 SSH_ATTEMPTS: int = 3
 
 
 def _ssh(host: str, cmd: str, *, timeout: int = 6,
          attempts: int = SSH_ATTEMPTS) -> tuple[int, str, str]:
-    """SSH, retried while the connection itself fails: (rc, stdout, stderr). Never raises."""
+    """(rc, stdout, stderr), retried on connection failure; never raises."""
     for attempt in range(attempts):
         if attempt:
             time.sleep(attempt)
@@ -67,8 +65,7 @@ def _probe_running_containers(host: str) -> Optional[set[str]]:
 
 
 def _probe_checkpoints(host: str, models_root: str) -> Optional[frozenset[str]]:
-    """Directories with a config.json or diffusers model_index.json and no unfinished
-    node.sh download (``.kloudllm-downloading``); None if unreadable."""
+    """Complete checkpoint directories under ``models_root``; None if unreadable."""
     rc, out, _ = _ssh(
         host,
         f"for d in {shlex.quote(models_root)}/*/; do "
@@ -80,12 +77,12 @@ def _probe_checkpoints(host: str, models_root: str) -> Optional[frozenset[str]]:
     return frozenset(line.strip() for line in out.splitlines() if line.strip())
 
 
-#: Any card outside GB10, RTX 5090 and RTX PRO 5000/6000 (lib.sh::detect_gpu_class)
+#: Card outside the supported classes
 UNSUPPORTED_GPU_CLASS: str = "unsupported"
 
 
 def _classify_gpu_name(name: str) -> str:
-    """Class token in lib.sh::detect_gpu_class's vocabulary; "unknown" for an empty name."""
+    """Card class from the GPU name, as lib.sh::detect_gpu_class."""
     name = (name or "").lower()
     if "gb10" in name:
         return "gb10"
@@ -98,7 +95,7 @@ def _classify_gpu_name(name: str) -> str:
     return UNSUPPORTED_GPU_CLASS if name.strip() else "unknown"
 
 
-#: GPU memory per compute process: container name or "-" for the host, MiB, card ordinal
+#: Per GPU process: container name (or -), MiB, card ordinal
 _VRAM_BY_OWNER = r"""
 map=$(docker ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null)
 cards=$(nvidia-smi --query-gpu=index,gpu_uuid --format=csv,noheader 2>/dev/null | tr -d ' ')
@@ -165,7 +162,7 @@ def _probe_card_sizes(host: str) -> tuple[tuple[int, ...], bool]:
         )
         if sizes:
             return sizes, False
-    # Unreachable is not unified: a discrete node would be sized by its system RAM
+    # Unreachable: no meminfo fallback
     if rc in (SSH_FAILED, 124):
         return (), False
     rc, out, _ = _ssh(host, "awk '/^MemTotal:/ {print $2}' /proc/meminfo")
@@ -174,32 +171,21 @@ def _probe_card_sizes(host: str) -> tuple[tuple[int, ...], bool]:
     return (), False
 
 
-def probe_node(
-    node_id: str, host: str, *,
-    models_root: Optional[str] = None,
-    retries: int = 1,
-) -> NodeProbe:
-    """Probe a node, retrying ``retries`` times while it looks dead.
-
-    Args:
-        models_root: checkpoint root on the node; omitted, checkpoints are not reported.
-    """
-    once = lambda: _probe_node_once(node_id, host, models_root=models_root)  # noqa: E731
-    probe = once()
-    attempts = max(0, retries)
-    # ssh itself failing was already retried; a retry would only repeat it
-    while not probe.alive and attempts > 0 and UNREACHABLE not in probe.raw_errors:
-        attempts -= 1
-        probe = once()
+def probe_node(node_id: str, host: str, *, models_root: Optional[str] = None) -> NodeProbe:
+    """Node probe, repeated once if it answers but looks dead."""
+    probe = _probe_node_once(node_id, host, models_root=models_root)
+    # SSH failures already retried in _ssh
+    if not probe.alive and UNREACHABLE not in probe.raw_errors:
+        probe = _probe_node_once(node_id, host, models_root=models_root)
     return probe
 
 
-#: raw error of a node whose SSH connection itself fails
+#: Error marker for SSH connection failure
 UNREACHABLE = "unreachable over SSH"
 
 
 def _probe_node_once(node_id: str, host: str, *, models_root: Optional[str] = None) -> NodeProbe:
-    # one connection test first, so a dead node costs one timeout, not one per probe
+    # Connection test first: one timeout per dead node
     rc, _, err = _ssh(host, "true", attempts=2)
     if rc == SSH_FAILED or rc == 124:
         detail = (err or "").strip().splitlines()[-1:] or [""]
@@ -214,7 +200,7 @@ def _probe_node_once(node_id: str, host: str, *, models_root: Optional[str] = No
 
     card_sizes, unified = _probe_card_sizes(host)
     gpu_class = _probe_gpu_class(host)
-    # Only GB10 shares system memory; any other card read as unified was misread
+    # Unified memory only on GB10
     if unified and gpu_class not in ("gb10", "unknown"):
         errors.append(f"{gpu_class} reported no card memory")
         card_sizes, unified = (), False
@@ -224,12 +210,10 @@ def _probe_node_once(node_id: str, host: str, *, models_root: Optional[str] = No
     # Sized by the smallest card
     total_vram = min(card_sizes) if card_sizes else 0
     arch = _probe_arch(host)
-    # A half-read node would look empty or full
     alive = listed is not None and total_vram > 0
     if listed is not None and not total_vram:
         errors.append("GPU memory could not be read")
 
-    # Unified memory: system RAM less the OS share
     usable = max(0, total_vram - _UNIFIED_RESERVE_BYTES) if unified and total_vram else None
     if card_sizes and len(set(card_sizes)) > 1:
         errors.append(
@@ -274,13 +258,7 @@ def node_id_from_host(host: str) -> str:
 
 
 def node_ids_for_hosts(hosts: Sequence[str]) -> dict[str, str]:
-    """Node id to SSH target, in input order.
-
-    A short id shared by two targets falls back to the bare host (no ``user@``).
-
-    Raises:
-        ValueError: a target listed twice.
-    """
+    """Node id to SSH target; a shared short id falls back to the bare host."""
     short = [node_id_from_host(h) for h in hosts]
     out: dict[str, str] = {}
     for host, sid in zip(hosts, short, strict=True):

@@ -1,7 +1,4 @@
-"""KloudLLM portal: model list, live state, API examples, coding-agent setup.
-
-Read-only and keyless: models from LiteLLM's config file, state from metrics-shim.
-"""
+"""KloudLLM portal: models, status, API examples, agent setup (read-only, keyless)."""
 
 from __future__ import annotations
 
@@ -28,9 +25,8 @@ POLLER = Poller(
     os.getenv("PORTAL_LITELLM_URL", "http://litellm:8000"),
     ttl=float(os.getenv("PORTAL_STATUS_TTL", "5")),
 )
-#: Gateway origin for examples; request origin when unset
+#: Example origin; request origin when unset
 PUBLIC_URL = os.getenv("PORTAL_PUBLIC_URL", "").rstrip("/")
-#: Key contact
 KEY_CONTACT = os.getenv("PORTAL_KEY_CONTACT") or "KloudLLM 운영자"
 SITE_NAME = os.getenv("PORTAL_TITLE") or "KloudLLM"
 
@@ -55,7 +51,7 @@ def _page(request: Request, template: str, active: str, status_code: int = 200, 
 
 
 def _default_chat(models) -> tuple[str, str, int | None]:
-    """Agent-guide defaults (main, small, context): the largest-context local chat model."""
+    """Default (main, small, context) for agent guides."""
     chats = [m for m in models if m.kind == "chat" and m.tools] or [m for m in models if m.kind == "chat"]
     local = [m for m in chats if m.local] or chats
     if not local:

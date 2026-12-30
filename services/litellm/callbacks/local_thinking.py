@@ -1,15 +1,6 @@
-"""Local thinking: a request's thinking switch reaches the local Qwen template.
+"""Local thinking: a request's thinking switch as `chat_template_kwargs.enable_thinking` on `local/*`.
 
-The local chat models start with thinking off (`--default-chat-template-kwargs`).
-Anthropic `thinking`, OpenAI `reasoning_effort` and Responses `reasoning.effort` reach vLLM only as
-`reasoning_effort`, which the Qwen template ignores; this sets
-`chat_template_kwargs.enable_thinking` from them for `local/*` models. A request
-that sets `chat_template_kwargs` itself is left alone.
-
-Not on a streamed /v1/messages request: LiteLLM 1.83.7's Anthropic stream puts
-the reasoning deltas inside a text block, which Claude Code rejects and then
-re-sends the whole turn unstreamed. There thinking stays off. On /v1/responses
-LiteLLM does not forward the switch at all.
+The Qwen template ignores `reasoning_effort`; a request's own `chat_template_kwargs` wins.
 """
 from __future__ import annotations
 
@@ -38,11 +29,7 @@ def thinking_switch(data: dict) -> Optional[bool]:
     return None
 
 
-#: LiteLLM's call type for /v1/messages
-ANTHROPIC_MESSAGES = "anthropic_messages"
-
-
-def apply(data: Any, call_type: str = "") -> bool:
+def apply(data: Any) -> bool:
     """Set enable_thinking on a local model's request; True when changed."""
     if not isinstance(data, dict):
         return False
@@ -53,8 +40,6 @@ def apply(data: Any, call_type: str = "") -> bool:
         return False
     switch = thinking_switch(data)
     if switch is None:
-        return False
-    if switch and call_type == ANTHROPIC_MESSAGES and data.get("stream"):
         return False
     data["chat_template_kwargs"] = {"enable_thinking": switch}
     return True
@@ -68,7 +53,7 @@ class LocalThinking(CustomLogger):
         data: dict,
         call_type: str,
     ) -> Optional[Union[Exception, str, dict]]:
-        return data if apply(data, str(call_type or "")) else None
+        return data if apply(data) else None
 
 
 thinking_instance = LocalThinking()

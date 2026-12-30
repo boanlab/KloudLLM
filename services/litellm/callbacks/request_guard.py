@@ -1,12 +1,6 @@
-"""Request guard: refuse body fields that let a caller reroute a request.
+"""Request guard: 400 field_not_allowed for body fields that reroute, re-price or mock a request.
 
-`user_config` builds a router from the caller's model list (any api_base, and
-`os.environ/` keys resolved server-side); `fallbacks` reaches models outside the
-team's list; `mock_*` skip the model. OpenRouter's own `models`, `route`,
-`provider` and `transforms`, and `extra_body` (forwarded as is), would let
-OpenRouter answer with another model than the one billed. `model_list` runs the
-caller's own deployments; `*_cost_per_*` re-prices a model for the whole
-process. Refused with 400 on every route before the request is routed.
+Also `max_chunks_per_doc`, which LiteLLM's vLLM rerank route answers with a 500.
 """
 from __future__ import annotations
 
@@ -37,12 +31,13 @@ REFUSED = frozenset({
     "route",
     "provider",
     "transforms",
+    # Not rerouting: a 400 in place of the rerank route's 500
+    "max_chunks_per_doc",
 })
 
 
 class FieldNotAllowedError(Exception):
-    """400 for a refused field, rendered like the gate's 429: LiteLLM overwrites
-    error.code with the status, so the code travels in type and a header."""
+    """400 for a refused field; error code in type and header (LiteLLM overwrites error.code)."""
 
     def __init__(self, field: str) -> None:
         self.message = f"request field {field!r} is not allowed"

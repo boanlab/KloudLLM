@@ -1,7 +1,4 @@
-"""Copy-ready examples per model and per coding agent.
-
-Keys come from ``KLOUDLLM_API_KEY``; ``base`` is the gateway origin without ``/v1``.
-"""
+"""Copy-ready examples per model and coding agent; ``base`` excludes ``/v1``."""
 
 from __future__ import annotations
 
@@ -116,11 +113,26 @@ with open("talk.wav", "rb") as f:
 print(text.text)"""),
         ]
     if kind == "tts":
+        def curl(body: dict) -> tuple[str, str, str]:
+            return ("curl", "bash", f"curl {v1}/audio/speech \\\n  {auth} \\\n"
+                    f"  -H 'Content-Type: application/json' \\\n"
+                    f"  -d '{_json(body)}' \\\n  --output out.wav")
+
+        if not model.local:
+            # OpenRouter: model's default voice
+            body = {"model": name, "input": "안녕하세요. 반갑습니다.", "response_format": "wav"}
+            return [curl(body), ("Python", "python", f"""import os, httpx
+
+resp = httpx.post(
+    "{v1}/audio/speech",
+    headers={{"Authorization": f"Bearer {{os.environ['{KEY_ENV}']}}"}},
+    json={_py_json(body)},
+    timeout=120,
+)
+resp.raise_for_status()
+open("out.wav", "wb").write(resp.content)""")]
         body = {"model": name, "input": "안녕하세요. 반갑습니다.", "voice": "sohee", "response_format": "wav"}
-        return [
-            ("curl", "bash", f"curl {v1}/audio/speech \\\n  {auth} \\\n  -H 'Content-Type: application/json' \\\n"
-                             f"  -d '{_json(body)}' \\\n  --output out.wav"),
-            ("Python", "python", f"""from openai import OpenAI
+        return [curl(body), ("Python", "python", f"""from openai import OpenAI
 import os
 
 client = OpenAI(base_url="{v1}", api_key=os.environ["{KEY_ENV}"])
@@ -128,8 +140,7 @@ audio = client.audio.speech.create(
     model="{name}", input="안녕하세요. 반갑습니다.", voice="sohee", response_format="wav",
 )
 audio.write_to_file("out.wav")
-# Content-Type 헤더는 항상 audio/mpeg 로 오니 response_format 을 따른다"""),
-        ]
+# Content-Type 헤더는 항상 audio/mpeg 로 오니 response_format 을 따른다""")]
     if kind == "image":
         body = {"model": name, "prompt": "노을 지는 바다, 수채화", "size": "1024x1024"}
         return [
@@ -159,12 +170,12 @@ open("out.png", "wb").write(base64.b64decode(img.data[0].b64_json))"""),
 
 
 def agent_guides(base: str, model: str, small: str, context: int | None) -> list[dict]:
-    """Coding-agent setup for a main and a small chat model."""
+    """Coding-agent setup for main and small models."""
     v1 = f"{base}/v1"
     ctx = context or 131072
     claude_env = {
         "ANTHROPIC_BASE_URL": base,
-        # unknown model names are assumed to hold 1M tokens; vLLM refuses past max_len
+        # Claude Code assumes 1M for unknown models
         "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(ctx),
         "ANTHROPIC_AUTH_TOKEN": "<발급받은 키>",
         "ANTHROPIC_MODEL": model,
@@ -194,7 +205,6 @@ def agent_guides(base: str, model: str, small: str, context: int | None) -> list
             "notes": [
                 "Claude Code 안에서 /status 를 입력해 base URL 이 이 주소인지 확인한다.",
                 "Claude 외 모델은 공식 지원 대상이 아니라 품질이 모델마다 다르다.",
-                "로컬 모델은 Claude Code 에서 thinking 없이 답한다(스트리밍 호환을 위해 꺼 둔다).",
             ],
         },
         {

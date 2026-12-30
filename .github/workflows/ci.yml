@@ -83,7 +83,7 @@ jobs:
         run: |
           docker run --rm --entrypoint python \
             -v "$PWD/services/litellm/tests/verify_spend_log_redaction.py:/tmp/verify_spend_log_redaction.py:ro" \
-            ghcr.io/berriai/litellm:v1.83.7-stable \
+            ghcr.io/berriai/litellm:v1.116.0 \
             /tmp/verify_spend_log_redaction.py
 
   images:
@@ -92,8 +92,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Images are named in the compose files, build-push-images.sh, and the
-      # publish workflow's catalogue and dropdown
+      # Compose files, build-push-images.sh and publish workflow image lists
       - name: Compare the lists
         run: |
           python3 - <<'EOF'

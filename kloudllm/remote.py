@@ -1,9 +1,4 @@
-"""Node work over SSH.
-
-apply   write ``<remote_dir>/compose.node.yml`` and NODE_API_KEY, ``compose up``, wait for /health
-live    start the instances under project ``kloudllm-check`` on offset ports, read the
-        KV cache vLLM sized, send one small request each, then remove them
-"""
+"""Node work over SSH: apply and live dry-run."""
 
 from __future__ import annotations
 
@@ -28,9 +23,9 @@ from kloudllm.nodes import CHECK_PROJECT, CONTAINER_PREFIX, NODE_PROJECT, Node
 COMPOSE_FILE = "compose.node.yml"
 CHECK_FILE = "compose.check.yml"
 CHECK_PREFIX = f"{CONTAINER_PREFIX}check-"
-#: Live dry-run host port offset above the instance ports
+#: Live dry-run host port offset
 CHECK_PORT_OFFSET = 10000
-#: vLLM containers outside this project that may hold model ports or cards
+#: Foreign vLLM container prefixes
 OTHER_VLLM_PREFIXES = ("vllm-", "omni-")
 
 Log = Callable[[str], None]
@@ -99,9 +94,7 @@ def wait_healthy(urls: dict[str, str], deadline: float, log: Log,
 
 @dataclass
 class ApplyResult:
-    node: Node
     ok: bool
-    healthy: dict[str, Optional[float]] = field(default_factory=dict)
     error: str = ""
 
 
@@ -114,17 +107,15 @@ def apply(fit: NodeFit, *, api_key: str, wait: Optional[int], log: Log) -> Apply
     """Write the node's compose file and bring its instances to it."""
     node = fit.node
     if fit.capacity is None:
-        return ApplyResult(node, False, error="the node was not read; nothing applied")
+        return ApplyResult(False, error="the node was not read; nothing applied")
     text = compose.render(fit)
     rc, out = ssh(node.host, _in_dir(node, f"cat > {COMPOSE_FILE}"), stdin=text)
     if rc != 0:
-        return ApplyResult(node, False, error=f"writing {COMPOSE_FILE}: {out}")
+        return ApplyResult(False, error=f"writing {COMPOSE_FILE}: {out}")
     rc, out = ssh(node.host, _in_dir(node, _set_env_key("NODE_API_KEY")), stdin=api_key)
     if rc != 0:
-        return ApplyResult(node, False, error=f"writing NODE_API_KEY to .env: {out}")
-    # no instances left: `up` refuses an empty file, `down` removes the old ones.
-    # --pull missing: an image changed in the node's .env is fetched; the locally
-    # built kloudllm-vllm:local is never pulled while present
+        return ApplyResult(False, error=f"writing NODE_API_KEY to .env: {out}")
+    # No instances: `down` (`up` refuses an empty file); --pull missing keeps local images
     up = (f"docker compose -p {NODE_PROJECT} -f {COMPOSE_FILE} "
           + ("up -d --remove-orphans --pull missing" if fit.rows else "down --remove-orphans"))
     log(f"  {node.id}: {up}")
@@ -132,16 +123,16 @@ def apply(fit: NodeFit, *, api_key: str, wait: Optional[int], log: Log) -> Apply
     if rc != 0:
         hint = (" — images missing: ./scripts/setup.sh nodes install --node " + node.id
                 if any(s in out for s in ("No such image", "pull access denied")) else "")
-        return ApplyResult(node, False, error=f"compose up: {out[-2000:]}{hint}")
+        return ApplyResult(False, error=f"compose up: {out[-2000:]}{hint}")
     if not fit.rows:
-        return ApplyResult(node, True)
+        return ApplyResult(True)
     if wait is None:
         wait = max(r.instance.model.start_period for r in fit.rows) + 120
     deadline = time.monotonic() + wait
     urls = {r.instance.name: node.url(r.instance) for r in fit.rows}
     healthy = wait_healthy(urls, deadline, log)
     missing = [n for n, t in healthy.items() if t is None]
-    return ApplyResult(node, not missing, healthy,
+    return ApplyResult(not missing,
                        error=f"not healthy in time: {', '.join(missing)}" if missing else "")
 
 
@@ -162,8 +153,6 @@ class LiveRow:
 
 @dataclass
 class LiveResult:
-    node: Node
-    target: Node
     rows: list[LiveRow] = field(default_factory=list)
     error: str = ""
 
@@ -177,7 +166,7 @@ _LABEL = re.compile(r'(\w+)="([^"]*)"')
 
 
 def kv_tokens(metrics: str) -> Optional[int]:
-    """KV cache size in tokens from vLLM's /metrics; None when it is not reported."""
+    """KV cache tokens from vLLM /metrics; None if absent."""
     m = _CACHE_INFO.search(metrics or "")
     if not m:
         return None
@@ -244,8 +233,8 @@ def smoke_request(row: Row, url: str, api_key: str) -> str:
 def live_check(fit: NodeFit, target: Node, *, api_key: str, timeout: int, requests: bool,
                keep: bool, log: Log) -> LiveResult:
     """Start ``fit``'s instances on ``target`` under the check project, measure, remove."""
-    result = LiveResult(node=fit.node, target=target)
-    # Same instances, rendered for the target host with the target's card-class args
+    result = LiveResult()
+    # Rendered for the target host and card class
     gpu_class = fit.capacity.gpu_class if fit.capacity else fit.node.gpu_class
     if target.id != fit.node.id:
         gpu_class = target.gpu_class

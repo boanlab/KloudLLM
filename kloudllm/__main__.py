@@ -65,8 +65,7 @@ def _load(required: bool = True) -> nodes.Cluster:
 
 
 def _selected(cluster: nodes.Cluster, key: Optional[str]) -> list[nodes.Node]:
-    """Nodes to act on: ``key`` alone, else every node not on hold. A hold node is
-    never checked, started or stopped, also when named."""
+    """Named node, else every node not on hold; a named hold node is refused."""
     if not cluster.nodes:
         print("error: nodes.yaml lists no node (a `nodes:` list of hosts)", file=sys.stderr)
         raise SystemExit(2)
@@ -125,7 +124,7 @@ def cmd_check(args) -> int:
     if not selected:
         print("no node to check (every node is on hold)")
         return 0
-    # the plan is checked before the download; starting (--live) needs the weights
+    # Weights required only for --live
     fits = _check_all(selected, offline=args.offline, weights_required=args.live)
     for f in fits:
         print_fit(f)
@@ -166,7 +165,7 @@ def cmd_check(args) -> int:
 
 
 def _check_all(selected, *, offline: bool, weights_required: bool = True) -> list:
-    """Each node's check; a progress line per probed node on stderr."""
+    """Check each node; progress on stderr."""
     out = []
     for n in selected:
         if not offline:
@@ -196,8 +195,7 @@ def cmd_apply(args) -> int:
     fits = _check_all(selected, offline=False)
     for f in fits:
         print_fit(f)
-    # a node with no SSH connection is skipped; it does not hold back the others.
-    # One that answers but fails its probe (docker, GPU memory) stays and blocks.
+    # Unreachable nodes skipped; failed probes block
     unreachable = [f for f in fits if f.unreachable]
     fits = [f for f in fits if not f.unreachable]
     for f in unreachable:
@@ -206,8 +204,7 @@ def cmd_apply(args) -> int:
     if bad and not args.force:
         print(f"not applied: {', '.join(bad)} do(es) not fit (--force applies anyway)")
         return 1
-    # a node never read (capacity None) is not applied even with --force: its rows
-    # are unknown, and an empty compose file would take its servers down
+    # Unprobed nodes skipped even with --force: an empty compose file stops their servers
     unprobed = [f for f in fits if f.capacity is None]
     fits = [f for f in fits if f.capacity is not None]
     for f in unprobed:
@@ -220,7 +217,7 @@ def cmd_apply(args) -> int:
         if answer not in ("y", "yes"):
             print("cancelled")
             return 1
-    # 3: applied, but some node failed or was skipped
+    # 3: partial apply
     rc = 3 if unreachable or unprobed else 0
     for f in fits:
         others = remote.other_vllm_containers(f)
@@ -239,7 +236,7 @@ def cmd_apply(args) -> int:
 
 
 def endpoint_values(cluster: nodes.Cluster) -> dict[str, str]:
-    """.env values for where each model answers; hold nodes are left out of the routes."""
+    """.env endpoint keys; hold nodes left out of routes."""
     vllm, images, hosts = [], [], []
     for node in cluster.nodes:
         if node.address not in hosts:
@@ -278,8 +275,7 @@ def cmd_endpoints(args) -> int:
 
 
 def cmd_list(args) -> int:
-    """One line per node: id, SSH target, remote_dir, models_root, hold (1 or -),
-    model ids, gpu_exporter (1 or -)."""
+    """TSV per node: id, host, remote_dir, models_root, hold, models, gpu_exporter."""
     del args
     for n in _load().nodes:
         models = ",".join(i.model.id for i in n.instances) or "-"
@@ -289,8 +285,8 @@ def cmd_list(args) -> int:
 
 
 def cmd_catalog(args) -> int:
-    """One line per model: id, api, openrouter, timeout, max_inflight,
-    presence_penalty, temperature, hf_repo, dir, runner, edits; "-" for empty."""
+    """TSV per model: id, api, openrouter, timeout, max_inflight, presence_penalty,
+    temperature, hf_repo, dir, runner, edits."""
     del args
     for s in catalog.load(MODELS_YAML).values():
         fields = (
@@ -341,7 +337,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     sub.add_parser("catalog", help="models.yaml as TSV").set_defaults(func=cmd_catalog)
 
     args = parser.parse_args(argv)
-    # Gated repositories' config.json
+    # HF_TOKEN for gated repositories' config.json
     if _env("HF_TOKEN"):
         os.environ.setdefault("HF_TOKEN", _env("HF_TOKEN"))
     return args.func(args)

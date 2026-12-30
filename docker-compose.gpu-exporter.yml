@@ -1,5 +1,4 @@
-# GPU-node hardware metrics (per-card GPU, node memory and CPU), served through
-# the orchestrator's /metrics/gpu-*. One per node, started by `scripts/node.sh`.
+# GPU-node hardware metrics, one per node (scripts/node.sh)
 name: kloudllm-exporter
 
 services:

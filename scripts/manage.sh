@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib.sh"
-# ledger files (plaintext keys) are never group- or world-readable
+# Owner-only ledger files
 umask 077
 
 usage() {
@@ -51,7 +51,6 @@ require_arg() { [[ -n "$2" ]] || { err "$1 required"; exit 1; }; }
 require_email() {
   [[ "$2" =~ ^[^@]+@[^@]+\.[^@]+$ ]] || { err "$1 must be email: $2"; exit 1; }
 }
-# Flag value guard: `--foo) need_val "$@"; foo="$2"; shift 2 ;;`
 need_val() { [[ -n "${2:-}" ]] || { err "$1 requires a value"; exit 1; }; }
 
 cmd_team_create() {
@@ -74,7 +73,7 @@ cmd_team_create() {
     echo "team exists: $alias (id=$existing)"; echo "$existing"; return 0
   fi
 
-  # no --models: an empty list, every model now and later
+  # Empty list: every model
   local models_json; models_json=$(tr ',' '\n' <<<"$models" | jq -R 'select(length > 0)' | jq -s .)
   local payload; payload=$(jq -n \
     --arg a "$alias" --argjson b "$budget" --arg d "$duration" \
@@ -82,20 +81,6 @@ cmd_team_create() {
     '{team_alias:$a, max_budget:$b, budget_duration:$d, tpm_limit:$tpm, rpm_limit:$rpm, models:$m}')
   local result; result=$(litellm_post "/team/new" "$payload")
   local team_id; team_id=$(echo "$result" | jq -r '.team_id')
-
-  local cache="${DATA_DIR}/teams.json"
-  if ! mkdir -p "${DATA_DIR}" 2>/dev/null; then
-    warn "could not write ${DATA_DIR} — team not cached locally"
-  elif [[ -f "$cache" ]]; then
-    if jq --argjson r "$result" '. += [$r]' "$cache" > "${cache}.tmp"; then
-      mv "${cache}.tmp" "$cache"
-    else
-      rm -f "${cache}.tmp"
-      warn "failed to update teams.json — jq error"
-    fi
-  else
-    echo "[$result]" > "$cache"
-  fi
   echo "team created: $alias (id=$team_id)"
   echo "$team_id"
 }
@@ -104,32 +89,14 @@ cmd_team_list() {
   litellm_get "/team/list" | jq -r '.[] | "\(.team_id)\t\(.team_alias)\tbudget:\(if .max_budget == null then "unlimited" else "\(.max_budget)$" end)\tmodels:\(if (.models // []) == [] then "all" else (.models | join(",")) end)"'
 }
 
-# Drop a team from the local record of created teams
-__forget_team() {
-  local cache="${DATA_DIR}/teams.json"
-  [[ -f "$cache" ]] || return 0
-  if jq --arg id "$1" 'map(select(.team_id != $id))' "$cache" > "${cache}.tmp" 2>/dev/null; then
-    mv "${cache}.tmp" "$cache"
-  else
-    rm -f "${cache}.tmp"
-  fi
-}
-
 cmd_team_delete() {
   local id=""
   while [[ $# -gt 0 ]]; do case "$1" in --id) need_val "$@"; id="$2"; shift 2 ;; *) shift ;; esac; done
   require_arg --id "$id"
   litellm_post "/team/delete" "$(jq -n --arg id "$id" '{team_ids: [$id]}')" | jq .
-  __forget_team "$id"
 }
 
-# Restricted teams: models no list names any more are dropped; nothing is added.
-# Kept regardless: any local/<id> in models.yaml (a node on hold comes back), any
-# OpenRouter model lib.sh or models.yaml names (exclusions can lift), any :free
-# model (taken from the live catalogue, which a run may not reach);
-# every local/* while a bare-URL endpoint exists (its names are known only while it
-# answers); OpenRouter models without an OpenRouter key; LiteLLM's own entries
-# (wildcards, all-proxy-models, all-team-models, no-default-models).
+# Unknown models dropped from restricted teams; listed, :free, local/* and LiteLLM entries kept
 cmd_team_sync() {
   local models; models="$(litellm_models_csv)"
   [[ -z "$models" ]] && { err "0 litellm models — run gen-litellm-config + restart first"; exit 1; }
@@ -140,8 +107,7 @@ cmd_team_sync() {
                 "$(env_get NODE_IMAGE_ENDPOINTS)" "$(env_get IMAGE_ENDPOINTS)" | tr ', ' '\n\n'); do
     [[ "$item" != *=* ]] && bare=1
   done
-  # every name a list in lib.sh or models.yaml gives, excluded right now or not:
-  # an exclusion (OR_MODEL_EXCLUDE, a run policy) can lift on a later run
+  # Listed names, excluded or not
   local named=() prov var m
   for prov in "${OR_PROVIDERS[@]}"; do
     var="${prov##*:}_MODELS[@]"
@@ -180,7 +146,6 @@ cmd_team_sync() {
   echo "team/sync: ${n_ok} updated, ${n_fail} failed"
 }
 
-# A restricted team's model list, replaced
 cmd_team_models() {
   local id="" models=""
   while [[ $# -gt 0 ]]; do
@@ -197,7 +162,7 @@ cmd_team_models() {
     ok "team ${id}: every model"; return 0
   fi
   models_json=$(tr ',' '\n' <<<"$models" | jq -R 'gsub("^\\s+|\\s+$"; "") | select(length > 0)' | jq -s .)
-  # an empty list would open every model; that takes --models all
+  # Empty list means every model: only via --models all
   [[ "$models_json" != "[]" ]] || { err "no model named (--models all for every model)"; exit 1; }
   local known unknown
   known=$(litellm_models_csv | tr ',' '\n' | jq -R . | jq -s .)
@@ -208,10 +173,10 @@ cmd_team_models() {
   ok "team ${id}: $(jq -r 'join(", ")' <<<"$models_json")"
 }
 
-# Application: team app-<name> plus one team key; the team's budget and limits apply
+# App: team app-<name> plus one team key
 __app_team() { echo "app-$1"; }
 
-# upperbound_key_generate_params of the LiteLLM config as JSON ({} if unreadable)
+# Key ceilings from the LiteLLM config, JSON
 __key_ceilings() {
   local cfg="${KLOUDLLM_LITELLM_CONFIG_FILE:-${__PROJECT_DIR}/services/litellm/config.yaml}"
   python3 - "$cfg" 2>/dev/null <<'PY' || echo '{}'
@@ -224,8 +189,7 @@ PY
 
 __app_issue_key() {  # $1=name  $2=team_id  [$3=owner user_id]
   local alias="app-$1-key" result key team ceil limits over
-  # the key carries the team's rate limits, else the key ceiling would cap the app;
-  # LiteLLM refuses a key above the ceiling, so a team limit over it is capped
+  # Team rate limits, capped at the key ceiling
   team=$(litellm_get "/team/info?team_id=$2" | jq -c '.team_info // {}') || team='{}'
   ceil=$(__key_ceilings)
   limits=$(jq -cn --argjson tm "$team" --argjson c "$ceil" '
@@ -313,7 +277,6 @@ cmd_app_delete() {
   fi
   litellm_post "/team/delete" "$(jq -n --arg id "$team_id" '{team_ids: [$id]}')" >/dev/null \
     || { err "keys revoked, but removing team $team_id failed: manage.sh team delete --id $team_id"; exit 1; }
-  __forget_team "$team_id"
   if [[ "$owner" == "app-$name" ]]; then
     litellm_post "/user/delete" "$(jq -n --arg u "$owner" '{user_ids: [$u]}')" >/dev/null \
       || warn "the admin user $owner remains: manage.sh user delete --id $owner"
@@ -338,7 +301,7 @@ cmd_app_rotate() {
   listing=$(litellm_get "/key/list?return_full_object=true&team_id=${team_id}")
   old=$(jq -r --arg a "app-$name-key" '[.keys[] | select(.key_alias == $a) | .token] | join(",")' <<<"$listing")
   owner=$(jq -r --arg a "app-$name-key" 'first(.keys[] | select(.key_alias == $a) | .user_id // empty) // ""' <<<"$listing")
-  # aliases are unique: each old key steps aside under its own alias until the new one exists
+  # Old keys renamed aside (unique aliases)
   local tok stamp moved=() key
   stamp=$(date -u +%Y%m%d%H%M%S)
   __app_unretire() {
@@ -381,7 +344,6 @@ cmd_user_list() {
     | "\(.user_id)\t\(.user_role)\tspend:\(.spend // 0)$"'
 }
 
-# Per-user spend vs monthly budget; RESET = next budget reset date
 cmd_user_usage() {
   local user_id=""
   while [[ $# -gt 0 ]]; do case "$1" in --user) need_val "$@"; user_id="$2"; shift 2 ;; *) shift ;; esac; done
@@ -399,7 +361,7 @@ cmd_user_usage() {
   else printf '%s\n' "$out"; fi
 }
 
-# Restores original_budget for expired topups
+# original_budget restore for expired topups
 reconcile_topups() {
   local f="${DATA_DIR}/topups.json"
   [[ -s "$f" ]] || return 0
@@ -475,7 +437,7 @@ record_issued_key() {
   if ! { mkdir -p "$DATA_DIR" && { [[ -f "$cache" ]] || (umask 077; echo '[]' > "$cache"); } \
          && [[ -w "$cache" ]]; } 2>/dev/null; then
     warn "could not write ${cache} — copy the key now; it is not shown again"
-    # this directory only: ./data also holds postgres's files, owned by its own uid
+    # Ledger directory only (./data holds postgres files)
     warn "  → sudo install -d -m 700 -o \"\$(id -u)\" -g \"\$(id -g)\" ${DATA_DIR}"
     [[ -e "$cache" && ! -w "$cache" ]] && warn "  → sudo chown \"\$(id -u):\$(id -g)\" ${cache}"
     return 0
@@ -491,7 +453,7 @@ record_issued_key() {
   fi
 }
 
-# Older ledger entries under an alias: dropped, or renamed to <alias>-retired
+# Other ledger entries under an alias: dropped or renamed <alias>-retired
 ledger_retire() {
   local alias="$1" keep="$2" how="$3" cache="${DATA_DIR}/keys.json"
   [[ -w "$cache" ]] || return 0
@@ -505,8 +467,7 @@ ledger_retire() {
   fi
 }
 
-# Rate limits a user or service key gets unless given: the ceiling in the LiteLLM
-# config is sized for app keys, which carry their team's limits
+# Default user/service key rate limits
 KEY_RPM_DEFAULT=500
 KEY_TPM_DEFAULT=1000000
 
@@ -533,7 +494,7 @@ cmd_key_issue() {
     local result
     if ! result=$(litellm_post "/key/generate" "$payload" 2>&1); then
       if grep -q 'already exists' <<<"$result"; then
-        # LiteLLM holds no plaintext to recover
+        # LiteLLM keeps no plaintext
         err "service key alias '$alias' already exists in LiteLLM."
         err "  → its plaintext, if issued here: ./scripts/manage.sh key show"
         err "  → or replace it: key list (its token hash), key revoke --key <hash>, then issue again"
@@ -604,7 +565,7 @@ cmd_key_revoke() {
   require_arg --key "$key"
   litellm_post "/key/delete" "$(KLOUDLLM_KEY="$key" jq -n '{keys: [$ENV.KLOUDLLM_KEY]}')" | jq .
   local cache="${DATA_DIR}/keys.json"
-  # given the token hash (key list), the ledger entry is the key whose SHA-256 it is
+  # Token hash to ledger key
   if [[ -f "$cache" && "$key" != sk-* ]]; then
     local k
     while IFS= read -r k; do

@@ -101,7 +101,7 @@
             <td class="num">${g.power != null ? Math.round(g.power) + " W" : "–"}</td></tr>`;
         }).join("")}</tbody></table>` : "";
         const ram = n.mem_total ? `<div class="sub">시스템 메모리 ${gib(n.mem_total - (n.mem_available ?? 0))} / ${gib(n.mem_total)} GiB</div>` : "";
-        // no exporter answer: down only when no model answers there either
+        // exporter silent: down only if no model answers
         const dot = n.up ? "ok" : n.models.length ? "unknown" : "down";
         return `<div class="node"><h3><span class="st ${dot}"><i class="dot"></i></span>${esc(n.node)}<span class="sub">${esc(kinds.join(", "))}${n.gpus.length ? ` × ${n.gpus.length}` : ""}</span></h3>
           ${n.up ? gpus || `<p class="sub">GPU 정보 없음</p>` : `<p class="sub">gpu-exporter 응답 없음${n.models.length ? " (모델은 응답 중)" : ""}</p>`}${ram}

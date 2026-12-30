@@ -113,9 +113,9 @@ def test_an_app_gets_an_unrestricted_team_and_a_key_bound_to_it(tmp_path: Path) 
 def test_team_sync_only_drops_models_that_left_the_catalogue(tmp_path: Path) -> None:
     result, calls = _run_manage(tmp_path, "team", "sync")
     assert result.returncode == 0, result.stderr
-    # unrestricted and up-to-date teams untouched; nothing is ever added. A catalogue
-    # model with no node now (qwen3.8-flash) stays, and so does an OpenRouter model
-    # while there is no OpenRouter key to judge it by
+    # Unrestricted and up-to-date teams untouched; nothing added. A catalogue model
+    # without a node (qwen3.8-flash) stays, as does an OpenRouter model while no
+    # OpenRouter key can judge it
     assert calls == [{"path": "update", "body": {
         "team_id": "restricted",
         "models": ["local/bge-m3", "local/qwen3.8-flash", "openai/x", "openai/gpt-oss-20b",

@@ -1,9 +1,7 @@
-# KloudLLM orchestrator: gateway (only published port), LiteLLM and its database,
-# metrics shim, portal. Routing: services/gateway/Caddyfile. Model servers run on
-# the GPU nodes (nodes.yaml, scripts/node.sh).
+# KloudLLM orchestrator; model servers run on the GPU nodes
 name: kloudllm
 
-# Per-service log rotation, independent of the daemon settings
+# Per-service log rotation
 x-logging: &logging
   driver: json-file
   options:
@@ -21,7 +19,6 @@ services:
     volumes:
       - ./services/gateway/Caddyfile:/etc/caddy/Caddyfile:ro
     environment:
-      # X-Metrics-Key for /metrics/*; required
       METRICS_KEY: ${METRICS_KEY:?the metrics key is required (openssl rand -hex 32)}
     healthcheck:
       test: [CMD, wget, -qO-, 'http://localhost:8080/health']
@@ -63,15 +60,14 @@ services:
       context: ./portal
     restart: always
     volumes:
-      # LiteLLM config (no secrets) and model catalogue; directories, as
-      # regeneration replaces files (tmp + mv)
+      # Directory mounts: regeneration replaces files (tmp + mv)
       - ./services/litellm:/config/litellm:ro
       - ./kloudllm:/config/kloudllm:ro
     environment:
       PORTAL_PUBLIC_URL: ${PORTAL_PUBLIC_URL:-}
       PORTAL_KEY_CONTACT: ${PORTAL_KEY_CONTACT:-}
       PORTAL_TITLE: ${PORTAL_TITLE:-KloudLLM}
-      # the gate's cap overrides, so the portal predicts the same 429s
+      # Same caps as the gate
       CONCURRENCY_GATE_CAPS: ${CONCURRENCY_GATE_CAPS:-}
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9300/portal/health')"]
@@ -103,7 +99,7 @@ services:
   litellm:
     container_name: kloudllm-litellm
     logging: *logging
-    image: ghcr.io/berriai/litellm:v1.83.7-stable
+    image: ghcr.io/berriai/litellm:v1.116.0
     restart: always
     init: true
     depends_on:
@@ -117,19 +113,18 @@ services:
       - /app/config.yaml
       - --port
       - "8000"
-      # ~600MB per worker
+      # ~600 MB each
       - --num_workers
       - "${LITELLM_NUM_WORKERS:-4}"
-      # Gunicorn: uvicorn's supervisor kills a worker missing a 5 s ping
+      # Gunicorn (uvicorn's supervisor kills workers missing a 5 s ping)
       - --run_gunicorn
     environment:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?the LiteLLM master key is required}
       DATABASE_URL: "postgres://${LITELLM_DB_USER:-litellm}:${LITELLM_DB_PASSWORD}@litellm-db:5432/litellm"
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-      # Bearer key for the GPU-node model servers
       NODE_API_KEY: ${NODE_API_KEY:-}
       LITELLM_LOG: ${LITELLM_LOG:-INFO}
-      # Served under the gateway's /litellm; unprefixed routes still answer
+      # Gateway prefix
       SERVER_ROOT_PATH: /litellm
       CONCURRENCY_GATE_CAPS: ${CONCURRENCY_GATE_CAPS:-}
       CONCURRENCY_GATE_TTL: ${CONCURRENCY_GATE_TTL:-1.5}
@@ -147,7 +142,7 @@ services:
 networks:
   kloudllm:
     driver: bridge
-  # LiteLLM database only; no outbound traffic
+  # LiteLLM database only, no outbound traffic
   litellm-data:
     driver: bridge
     internal: true

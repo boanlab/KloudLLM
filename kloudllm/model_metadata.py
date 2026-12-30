@@ -1,11 +1,4 @@
-"""Architecture metadata from a checkpoint's config.json, parsed without transformers.
-
-Lookup order:
-    1. Local cache:  ~/.cache/kloudllm/models/<id>.json
-    2. Node probe:   ssh <host> cat <models_root>/<dir>/config.json
-    3. Hugging Face: https://huggingface.co/<repo>/resolve/main/config.json
-       (HF_TOKEN for gated repositories)
-"""
+"""Checkpoint config.json metadata: local cache, then the node, then the Hugging Face Hub."""
 
 from __future__ import annotations
 
@@ -75,7 +68,7 @@ def _fetch_hub(repo: str, timeout: int = 15) -> Optional[dict]:
 
 
 def _unwrap_text_config(cfg: dict) -> dict:
-    """Promote a nested ``text_config`` (multimodal checkpoints) to the top level; outer keys win."""
+    """Nested ``text_config`` merged into the top level; outer keys win."""
     inner = cfg.get("text_config")
     if not isinstance(inner, dict):
         return cfg
@@ -98,8 +91,7 @@ def _parse_dtype(cfg: dict) -> Dtype:
     if "nvfp4" in method or "nvfp4" in fmt:
         return Dtype.NVFP4
 
-    # compressed-tensors / modelopt: width in config_groups.*.weights.num_bits.
-    # Smallest width wins — the bulk drives the footprint.
+    # compressed-tensors / modelopt bit widths; the smallest dominates
     widths = {
         int(g["weights"]["num_bits"])
         for g in (qcfg.get("config_groups") or {}).values()
@@ -118,12 +110,7 @@ def _parse_dtype(cfg: dict) -> Dtype:
 
 
 def _count_kv_bearing_layers(cfg: dict) -> int:
-    """Layers whose KV grows with sequence length.
-
-    Hybrid models declare them as a ``layer_types`` list or a
-    ``full_attention_interval`` stride (only honoured alongside linear-attention
-    keys); every other model is all layers. Encoder-decoders count the decoder.
-    """
+    """Full-attention layers: ``layer_types``, a linear-attention stride, else all (decoder) layers."""
     layer_types = cfg.get("layer_types")
     if isinstance(layer_types, list) and layer_types:
         full = sum(1 for t in layer_types if t == "full_attention")
@@ -174,11 +161,7 @@ def _resolve_head_dim(cfg: dict) -> int:
 
 
 def _estimate_weight_bytes(cfg: dict, dtype: Dtype) -> int:
-    """Analytic weight size when the on-disk size is unknown.
-
-    Dominant tensors only (embed + L × per-layer). MoE: every expert counted
-    (vLLM keeps them all resident).
-    """
+    """Analytic weight size: embeddings plus attention and FFN per layer, all MoE experts."""
     L = int(cfg.get("num_hidden_layers") or 0)
     H = int(cfg.get("hidden_size") or 0)
     Iff = int(cfg.get("intermediate_size") or 4 * H)
@@ -194,7 +177,7 @@ def _estimate_weight_bytes(cfg: dict, dtype: Dtype) -> int:
 
 
 def image_metadata(model_id: str, weight_bytes: int) -> ModelMetadata:
-    """Metadata of a picture model: only its weight counts, there is no KV cache."""
+    """Weight-only metadata for an omni model."""
     return ModelMetadata(
         model_id=model_id, n_layers=0, n_kv_heads=0, head_dim=0,
         weight_dtype=Dtype.BF16, weight_bytes=weight_bytes,
@@ -207,24 +190,12 @@ def fetch(
     probe_host: Optional[str] = None,
     probe_path: Optional[str] = None,
     on_disk_weight_bytes: Optional[int] = None,
-    hub: bool = False,
 ) -> ModelMetadata:
-    """Metadata for ``model_id`` (a Hugging Face repository) from the cache, a node
-    probe, or the Hub.
-
-    Args:
-        probe_host: ssh target on a cache miss.
-        probe_path: remote path to config.json.
-        on_disk_weight_bytes: measured size, overriding the analytic estimate.
-        hub: fall back to the Hugging Face Hub.
-
-    Raises:
-        FileNotFoundError: no source answered.
-    """
+    """Metadata for a Hugging Face repository; FileNotFoundError if no source answers."""
     cfg = _load_local(model_id)
     if cfg is None and probe_host and probe_path:
         cfg = _probe_node(probe_host, probe_path)
-    if cfg is None and hub:
+    if cfg is None:
         cfg = _fetch_hub(model_id)
     if cfg is None:
         raise FileNotFoundError(
@@ -252,7 +223,7 @@ def fetch(
 
 
 def _resolve_native_ctx(cfg: dict) -> int:
-    """Native context from config.json; ``max_target_positions`` is the decoder's (whisper: 448)."""
+    """Native context; ``max_target_positions`` for encoder-decoders."""
     for key in ("max_position_embeddings", "max_sequence_length", "n_positions",
                 "max_target_positions"):
         value = cfg.get(key)

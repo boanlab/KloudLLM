@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
-"""OpenRouter run policy: which endpoints a model may run on.
+"""OpenRouter run policy over cached endpoint and ZDR documents (no network).
 
-Pure logic over two OpenRouter documents that the shell side fetches and caches
-(`/api/v1/models/<id>/endpoints` and `/api/v1/endpoints/zdr`), so it can be tested
-with fixtures and never touches the network itself.
-
-  decide  one model: the `provider` request object, the model_info facts, or an exclusion
-  table   one model: its endpoints (provider, quantization, price, context, uptime, ZDR)
+  decide  one model: `provider` request object, model_info facts, or exclusion
+  table   one model: endpoint listing
 """
 from __future__ import annotations
 
@@ -16,8 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-#: OpenRouter's `provider.quantizations` values that say what the weights are;
-#: `unknown` is the one it uses for "not disclosed"
+# Disclosed quantizations (`unknown` = not disclosed)
 DISCLOSED = ("int4", "int8", "fp4", "fp6", "fp8", "fp16", "bf16", "fp32")
 
 
@@ -38,8 +33,7 @@ def _price(value: Any) -> float | None:
 
 
 def normalize(endpoints_doc: Any, zdr_doc: Any) -> list[dict[str, Any]] | None:
-    """Endpoints of one model with their disclosed quantization and ZDR flag; None when
-    either document is missing or unreadable (nothing can be said about eligibility)."""
+    """Endpoints with quantization and ZDR flag; None when a document is unreadable."""
     if not isinstance(endpoints_doc, dict) or not isinstance(zdr_doc, dict):
         return None
     data = endpoints_doc.get("data")
@@ -82,11 +76,7 @@ def _is(ep: dict[str, Any], wanted: str) -> bool:
 
 def decide(slug: str, eps: list[dict[str, Any]] | None, *, open_weight: bool, zdr_only: bool,
            pin: str, quantizations: tuple[str, ...] = DISCLOSED) -> dict[str, Any]:
-    """The routing decision for one OpenRouter model.
-
-    `open_weight` is the strict policy applying to it (disclosed quantization and ZDR only);
-    `zdr_only` is the global ZDR switch; `pin` is `Provider[|Provider...]` or empty.
-    """
+    """Routing decision for one model; `pin` is `Provider[|Provider...]` or empty."""
     pins = [p.strip() for p in pin.split("|") if p.strip()]
     filt: dict[str, Any] = {}
     if open_weight:
@@ -100,7 +90,7 @@ def decide(slug: str, eps: list[dict[str, Any]] | None, *, open_weight: bool, zd
         "eligible": None, "warnings": [],
     }
     if eps is None:
-        # Nothing to check against: the request filter still enforces the policy upstream
+        # No endpoint data: the request filter enforces the policy upstream
         result["warnings"].append(
             f"{slug}: endpoint data unavailable — filter applied, eligibility not checked"
             + (f", pin '{pin}' ignored" if pins else ""))

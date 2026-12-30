@@ -1,5 +1,4 @@
-"""nodes.yaml and models.yaml: loading, dry-run, compose rendering, endpoints.
-Offline: metadata bound by hand, capacity declared."""
+"""nodes.yaml and models.yaml: loading, dry-run, compose, endpoints (offline)."""
 
 from __future__ import annotations
 
@@ -198,7 +197,7 @@ def test_without_a_share_the_estimate_is_rendered(tmp_path):
         """).nodes[0]
     spec = CATALOG["bge-reranker-v2-m3"]
     assert spec.util_for("gb10") is not None and spec.util_for("pro6000") is None
-    result = _fit(node)  # a pro6000: the catalogue's share is for GB10 only
+    result = _fit(node)  # catalogue share is GB10-only
     assert result.rows[0].gpu_util == result.rows[0].suggested
     need = sizing.per_card_need(spec.bind(_meta(spec.hf_repo, weight_bytes=2 * GB)),
                                 max_len=4096, sessions=1, tp=1, card_bytes=96 * GB)
@@ -337,7 +336,7 @@ def test_write_env_replaces_only_its_own_keys(tmp_path, monkeypatch):
 def test_kv_dtype_follows_the_model_args():
     assert sizing.kv_dtype(CATALOG["qwen3.8-27b"]) is Dtype.FP8
     assert sizing.kv_dtype(CATALOG["whisper-large-v3"]) is Dtype.BF16
-    # the launch args as a whole: the last --kv-cache-dtype wins, as in vLLM
+    # Last --kv-cache-dtype wins
     spec = CATALOG["qwen3.8-27b"]
     assert sizing.kv_dtype(spec, [*spec.args, "--kv-cache-dtype", "auto"]) is Dtype.BF16
     assert sizing.kv_dtype(spec, ["--kv-cache-dtype=auto", "--kv-cache-dtype=fp8_e4m3"]) is Dtype.FP8
@@ -369,7 +368,7 @@ def test_the_launch_args_follow_the_class_the_check_used(tmp_path):
             models: [qwen3.8-flash]
         """).nodes[0]
     checked = _fit(node, **{"qwen3.8-flash": 30 * GB})
-    # nodes.yaml without `gpu:`: the probed class still decides the args
+    # No declared gpu: probed class decides
     checked.node = dataclasses.replace(node, gpu_class="")
     command = yaml.safe_load(compose.render(checked))["services"]["qwen3.8-flash"]["command"]
     assert '{"disk_offload": true}' in command

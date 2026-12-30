@@ -1,12 +1,11 @@
-# Lint and test settings. kloudllm is a plain package run as
-# `python3 -m kloudllm`; there is no build system.
+# Lint and test settings (no build system)
 
 [tool.ruff]
 target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
-# Pyflakes, pycodestyle errors, isort, bugbear; no `UP` (the code keeps `Optional[...]`)
+# No `UP`: the code keeps `Optional[...]`
 select = ["E4", "E7", "E9", "F", "I", "B"]
 
 [tool.pytest.ini_options]

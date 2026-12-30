@@ -27,23 +27,23 @@ class ModelMetadata:
     """Architecture facts from the checkpoint's config.json."""
 
     model_id: str
-    #: KV-bearing (full-attention) layers only; hybrid models carry KV on a subset
+    #: Full-attention (KV-bearing) layers
     n_layers: int
-    #: KV heads (GQA), not attention heads
+    #: KV heads (GQA)
     n_kv_heads: int
     head_dim: int
     weight_dtype: Dtype
     weight_bytes: int
-    #: MLA: one compressed latent per layer in place of 2*H*d
+    #: MLA latent width per layer
     kv_latent_dim: Optional[int] = None
     #: Native context (max_position_embeddings)
     native_ctx: int = 0
-    #: Sliding-window layers: KV bounded at ``sliding_window`` tokens, charged per sequence
+    #: Sliding-window layers, KV capped at ``sliding_window`` tokens
     sliding_layers: int = 0
     sliding_window: int = 0
 
 
-#: Discrete-card headroom (driver context, fragmentation, display): a clamped fraction of the card
+#: Discrete-card headroom: clamped fraction of the card
 RESERVE_FRACTION: float = 0.08
 RESERVE_MIN_BYTES: int = 1 * GB
 RESERVE_MAX_BYTES: int = 8 * GB
@@ -68,10 +68,10 @@ class NodeSpec:
     gpu_class: str
     #: Memory of one card
     total_vram_bytes: int
-    #: Capacity ceiling below physical memory (unified-memory nodes)
+    #: Usable memory on a unified-memory node
     usable_vram_bytes: Optional[int] = None
     gpu_count: int = 1
-    #: GPU memory held outside this project, by CUDA device ordinal
+    #: Foreign GPU memory per card
     foreign_vram_by_card: tuple[int, ...] = ()
     #: "amd64" | "arm64" | "" on probe failure
     arch: str = ""

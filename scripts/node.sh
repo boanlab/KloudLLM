@@ -42,7 +42,7 @@ usage() { sed -n '2,/^[^#]/p' "$0" | sed -n 's/^# \{0,1\}//p'; exit "${1:-1}"; }
 
 # ───────────────────────── catalogue ─────────────────────────
 
-# models.yaml as TSV; system PyYAML, else uv
+# models.yaml as TSV (system PyYAML, else uv)
 catalog_rows() {
   if python3 -c "import yaml" 2>/dev/null; then
     (cd "$PROJECT_DIR" && python3 -m kloudllm catalog)
@@ -65,21 +65,20 @@ load_catalog() {
   done <<<"$rows"
 }
 
-# Present while a download is unfinished; the orchestrator's check skips such a directory
+# Unfinished-download marker
 PARTIAL_MARKER=".kloudllm-downloading"
 
-# Weights present: every shard each index names (top level and diffusers
-# components), else any safetensors, else a .bin-only checkpoint
+# Weight completeness: indexed shards, else safetensors, else .bin
 weights_complete() {
   local dest="$1" index shard shards dir
   [[ -f "$dest/config.json" || -f "$dest/model_index.json" ]] || return 1
   local indexed=0
   while IFS= read -r index; do
     dir="$(dirname "$index")"
-    # a .bin index beside safetensors names files that are not used
+    # .bin index beside safetensors: unused
     [[ "$index" == *.bin.index.json ]] && compgen -G "$dir/*.safetensors" >/dev/null && continue
     indexed=1
-    # an unreadable index (cut short) is incomplete, not empty
+    # Unreadable (truncated) index: incomplete
     shards="$(jq -r '.weight_map[]' "$index" 2>/dev/null | sort -u)" && [[ -n "$shards" ]] || return 1
     while IFS= read -r shard; do
       [[ -s "$dir/$shard" ]] || return 1
@@ -115,7 +114,7 @@ cmd_install() {
   command -v docker &>/dev/null || { err "Docker not found."; exit 1; }
   ok "Docker $(docker --version | awk '{print $3}' | tr -d ',')"
 
-  # real --gpus run; `docker info` Runtimes has false negatives
+  # Real --gpus run: `docker info` Runtimes has false negatives
   hdr "1. GPU runtime"
   if docker run --rm --gpus all --entrypoint nvidia-smi nvcr.io/nvidia/cuda:12.6.3-base-ubuntu24.04 -L &>/dev/null; then
     ok "GPU passthrough confirmed (--gpus all)"
@@ -140,7 +139,7 @@ cmd_install() {
   fi
   local digest; digest="$(image_base_digest "$base")"
   [[ -n "$digest" ]] && echo "  digest:  $digest"
-  # local layer: pytest (torch._dynamo), audio decoders for transcription
+  # Local layer: pytest (torch._dynamo), audio decoders for transcription
   docker build --quiet --build-arg "BASE_IMAGE=${digest:-$base}" -t "$VLLM_IMAGE_LOCAL" \
     "${PROJECT_DIR}/services/vllm" >/dev/null
   ok "image ready: $(docker image inspect "$VLLM_IMAGE_LOCAL" --format '{{.Size}}' | awk '{printf "%.1fGB",$1/1024/1024/1024}')"
@@ -152,7 +151,7 @@ cmd_install() {
   fi
   env_set VLLM_BASE_IMAGE "$base"
   [[ -n "$digest" ]] && env_set VLLM_BASE_DIGEST "$digest"
-  # driver new enough for the image's CUDA
+  # Driver vs image CUDA check
   local cuda_err
   if ! cuda_err="$(docker run --rm --gpus all --entrypoint python3 "$VLLM_IMAGE_LOCAL" \
       -c 'import torch; torch.cuda.init(); print(torch.cuda.get_device_name(0))' 2>&1)"; then
@@ -218,7 +217,7 @@ pull_one() {
     uv tool run --from "huggingface_hub[hf_xet]" hf download \
       "$repo" --local-dir "$dest" --max-workers 4 "${excludes[@]}" \
     || { err "download failed: $repo — re-run to resume"; return 1; }
-  # .bin only where a repo ships nothing else
+  # .bin kept only when no safetensors
   if compgen -G "$dest/*.safetensors" >/dev/null; then
     rm -f "$dest"/*.bin "$dest"/*.bin.index.json 2>/dev/null || true
   fi

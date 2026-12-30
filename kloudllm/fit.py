@@ -1,8 +1,4 @@
-"""Calculated dry-run: do a node's instances fit on its cards?
-
-Capacity is probed over SSH or, offline, read from nodes.yaml. Each instance is
-charged its declared ``gpu_util`` share on its cards, else the estimate.
-"""
+"""Calculated dry-run: each instance charged its gpu_util share, else the estimate, per card."""
 
 from __future__ import annotations
 
@@ -17,7 +13,7 @@ from kloudllm.types import GB, NodeSpec, default_reserve_bytes
 
 
 def launch_args(spec: ModelSpec, inst: Instance, gpu_class: str) -> list[str]:
-    """The model's own vLLM args, as launched: catalogue, card class, then instance."""
+    """Model vLLM args: catalogue, card class, then instance."""
     return [*spec.args, *spec.class_args(gpu_class), *inst.args]
 
 
@@ -28,7 +24,7 @@ class Capacity:
     card_count: int
     #: Memory of one card; the base of --gpu-memory-utilization
     card_total: int
-    #: Per card: memory less the reserve and foreign use
+    #: Per-card budget after reserve and foreign use
     card_budget: tuple[int, ...]
     #: Checkpoint directories under models_root; None when not read
     checkpoints: Optional[frozenset[str]] = None
@@ -45,11 +41,11 @@ class Row:
     sessions: int = 0
     #: Estimated bytes per card
     need: int = 0
-    #: Bytes per card taken: the gpu_util share, or the estimate
+    #: Charged bytes per card
     charge: int = 0
     #: Rendered --gpu-memory-utilization; None for vllm-omni
     gpu_util: Optional[float] = None
-    #: Share the estimate needs
+    #: Estimated gpu_util
     suggested: Optional[float] = None
     running: bool = False
     problems: list[str] = field(default_factory=list)
@@ -72,7 +68,7 @@ class NodeFit:
 
     @property
     def unreachable(self) -> bool:
-        """No SSH connection at all (not a probe that failed on the node)."""
+        """No SSH connection (not a failed probe)."""
         return self.capacity is None and any(inventory.UNREACHABLE in p for p in self.problems)
 
     def gpu_utils(self) -> dict[str, float]:
@@ -100,7 +96,7 @@ def probed_capacity(node: Node) -> tuple[Optional[Capacity], str]:
             "memory held outside this project: "
             + ", ".join(f"card {i} {f / GB:.1f} GiB" for i, f in enumerate(foreign) if f),
         )
-    # a card the probe could not name keeps the class nodes.yaml declares
+    # Unnamed card: declared class
     gpu_class = spec.gpu_class
     if gpu_class in ("", "unknown", inventory.UNSUPPORTED_GPU_CLASS) and node.gpu_class:
         gpu_class = node.gpu_class
@@ -128,11 +124,7 @@ def declared_capacity(node: Node) -> tuple[Optional[Capacity], str]:
 
 
 def bind(spec: ModelSpec, node: Node, capacity: Capacity, *, remote: bool) -> ModelSpec:
-    """The spec with its checkpoint metadata bound.
-
-    Raises:
-        FileNotFoundError: no config.json from the cache, the node or the Hub.
-    """
+    """Spec with checkpoint metadata bound; FileNotFoundError without config.json."""
     if spec.metadata is not None:
         return spec
     path = f"{node.models_root}/{spec.dir}"
@@ -149,19 +141,17 @@ def bind(spec: ModelSpec, node: Node, capacity: Capacity, *, remote: bool) -> Mo
         probe_host=node.host if on_node else None,
         probe_path=f"{path}/config.json" if on_node else None,
         on_disk_weight_bytes=weight,
-        hub=True,
     )
     return spec.bind(metadata)
 
 
 def evaluate(node: Node, capacity: Capacity, bound: dict[str, ModelSpec],
              failed: dict[str, str], *, weights_required: bool = True) -> NodeFit:
-    """Charge every instance of ``node`` on its cards. Missing weights fail it, or
-    are a note when not ``weights_required`` (a plan checked before the download)."""
+    """Charge each instance on its cards; missing weights fail only if ``weights_required``."""
     fit = NodeFit(node=node, capacity=capacity, card_use=[0] * capacity.card_count)
     fit.notes.extend(capacity.notes)
     for inst in node.instances:
-        # Unpinned: cards 0..tp-1, as vLLM takes them with every card visible
+        # Unpinned: cards 0..tp-1
         cards = inst.cards or tuple(range(inst.tensor_parallel))
         row = Row(instance=inst, cards=cards, running=inst.container in capacity.running)
         fit.rows.append(row)
@@ -229,7 +219,7 @@ def evaluate(node: Node, capacity: Capacity, bound: dict[str, ModelSpec],
 
 
 def check_node(node: Node, *, offline: bool, weights_required: bool = True) -> NodeFit:
-    """Probe (or read the declared) capacity, bind the node's models and charge them."""
+    """Probed or declared capacity, bound models, charged."""
     capacity, error = declared_capacity(node) if offline else probed_capacity(node)
     if capacity is None:
         return NodeFit(node=node, capacity=None, problems=[error])

@@ -52,7 +52,7 @@ usage() { sed -n '2,/^[^#]/p' "$0" | sed -n 's/^# \{0,1\}//p'; }
 
 # ───────────────────────── shared steps ─────────────────────────
 
-# PyYAML, the kloudllm package's only dependency
+# PyYAML (kloudllm's only dependency)
 ensure_python_deps() {
   command -v python3 &>/dev/null || { err "python3 not found"; return 1; }
   python3 -c "import yaml" 2>/dev/null && return 0
@@ -97,20 +97,19 @@ step_env_validate() {
     [[ -z "$(env_get "$key")" || "$(env_get "$key")" == change-me-* ]] && missing+=("$key")
   done
   (( ${#missing[@]} )) && { err "unfilled secrets: ${missing[*]} — ./scripts/gen-env.sh --fill"; exit 1; }
-  # gateway rejects shorter /metrics keys
   local metrics_key; metrics_key="$(env_get METRICS_KEY)"
   [[ ${#metrics_key} -ge 32 && "$metrics_key" =~ ^[A-Za-z0-9]+$ ]] \
     || { err "METRICS_KEY must be 32+ alphanumeric characters — openssl rand -hex 32"; exit 1; }
   ok "secrets are set"
 }
 
-# Every vLLM URL in .env, id= dropped
+# Every model server URL in .env
 vllm_urls_csv() {
   awk '/^(NODE_ENDPOINTS|NODE_IMAGE_ENDPOINTS|VLLM_ENDPOINTS|IMAGE_ENDPOINTS)=/ { sub(/^[^=]*=/, ""); print }' .env 2>/dev/null \
     | tr ',' '\n' | sed 's/^[[:space:]]*//; s/^[^=]*=//; /^$/d' | paste -sd, -
 }
 
-# Servers first: gen-litellm-config.sh reads each context from /v1/models
+# vLLM readiness before config generation (contexts from /v1/models)
 step_wait_vllm() {
   local csv; csv="$(vllm_urls_csv)"
   [[ -n "$csv" ]] || return 0
@@ -158,7 +157,7 @@ step_apply_configs() {
 
 step_compose_up() {
   hdr "3. Starting the stack"
-  # created as this user before Docker creates ./data as root for postgres
+  # Ledger directory before Docker creates ./data as root
   mkdir -p "$DATA_DIR" 2>/dev/null \
     || warn "${DATA_DIR} not writable — manage.sh cannot keep its key ledger (sudo install -d -m 700 -o \"\$(id -u)\" -g \"\$(id -g)\" ${DATA_DIR})"
   if (( BUILD_LOCAL )); then
@@ -169,7 +168,6 @@ step_compose_up() {
     return 0
   fi
 
-  # --no-build: a missing published image fails instead of building locally
   docker compose pull --ignore-pull-failures
   if ! docker compose up -d --no-build; then
     err "an image is missing and could not be pulled"
@@ -219,8 +217,7 @@ role_urls() {
 
 # ───────────────────────── GPU nodes ─────────────────────────
 
-# Node rows (id, host, remote_dir, models_root, hold, models, gpu_exporter);
-# NODE_FILTER: id, host or SSH target
+# Node rows, filtered by NODE_FILTER (id, host or SSH target)
 NODE_FILTER=""
 node_rows() {
   have_nodes || { err "no ${NODES_FILE} — copy nodes.example.yaml"; return 1; }
@@ -232,7 +229,7 @@ node_rows() {
   printf '%s\n' "$rows"
 }
 
-# scripts/node.sh on every non-held node, after pushing the repo and seeding .env
+# node.sh on every non-held node
 run_on_nodes() {  # $1=per-node args mode (fixed|models)  rest=node.sh args
   local mode="$1"; shift
   local rows id host dir root hold models exporter n=0 fail=0 args
@@ -262,7 +259,6 @@ run_on_nodes() {  # $1=per-node args mode (fixed|models)  rest=node.sh args
     rsync_push_env_if_absent "$host" "$dir" "$root" || warn "${host}: could not seed .env"
     local q="" a
     for a in "${args[@]}"; do q+=" $(printf '%q' "$a")"; done
-    # models_root from nodes.yaml, the same root compose mounts
     ssh_run "$host" "$dir" "VLLM_MODELS_ROOT=$(printf '%q' "$root") ./scripts/node.sh${q}" \
       || { warn "failed: ${id}"; fail=$((fail+1)); }
   done <<<"$rows"
@@ -271,8 +267,7 @@ run_on_nodes() {  # $1=per-node args mode (fixed|models)  rest=node.sh args
   (( fail == 0 ))
 }
 
-# After node changes: endpoints, LiteLLM config, restart. apply already waited
-# for health, so a failed node's servers are not waited on for long
+# Endpoints, LiteLLM config and restart after node changes
 refresh_litellm() {
   KLOUDLLM_VLLM_WAIT_TIMEOUT="${KLOUDLLM_VLLM_WAIT_TIMEOUT:-120}" step_wait_vllm
   step_gen_configs
@@ -281,7 +276,7 @@ refresh_litellm() {
 
 role_nodes() {
   local cmd="${1:-}"; shift || true
-  # --node parsed here for SSH-side commands; python commands parse their own
+  # --node for SSH-side commands
   local rest=() a
   NODE_FILTER=""
   case "$cmd" in
@@ -306,7 +301,7 @@ role_nodes() {
     check|render|endpoints|list|catalog) kloudllm_py "$cmd" "$@" ;;
     apply)
       [[ "${YES:-0}" == 1 ]] && set -- "$@" -y
-      # 3: applied with some node failed; the rest still go into LiteLLM
+      # rc 3: partial apply
       local rc=0
       kloudllm_py apply "$@" || rc=$?
       (( rc == 0 || rc == 3 )) || return "$rc"
@@ -380,7 +375,7 @@ role_clean() {
   fi
   docker compose down -v --remove-orphans 2>&1 | sed 's/^/  /' || true
   if [[ -d ./data ]] && ! rm -rf ./data 2>/dev/null; then
-    # postgres owns its directory (uid 999, 0700): remove it from a container
+    # Postgres-owned files: removal from a container
     local image
     image="$(grep -m1 '^postgres:' <<<"$(docker compose config --images 2>/dev/null)")" || image=postgres:16.13
     docker run --rm -v "$PWD/data:/d" "$image" sh -c 'rm -rf /d/* /d/.[!.]*' >/dev/null 2>&1 || true

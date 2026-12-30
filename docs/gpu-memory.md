@@ -1,35 +1,29 @@
 # GPU memory guide
 
-Whether a node's models fit, how the dry-run decides it, and how much each
-model occupies. Read this when writing `nodes.yaml`, sizing a node, or
-diagnosing an OOM.
+Whether a node's models fit, and how much each model takes.
 
 ```bash
-# calculated, against the node's free memory
-./scripts/setup.sh nodes check [--node <id>]
-# calculated, against nodes.yaml's card_memory
-./scripts/setup.sh nodes check --offline
-# start, measure, remove
-./scripts/setup.sh nodes check --live [--node <id>] [--on <id>]
+./scripts/setup.sh nodes check [--node <id>]             # against free memory
+./scripts/setup.sh nodes check --offline                 # against card_memory
+./scripts/setup.sh nodes check --live [--node <id>] [--on <id>]  # real run
 ```
 
-`nodes check` is `python3 -m kloudllm check`; it changes nothing on the nodes
-unless `--live`.
+`nodes check` is `python3 -m kloudllm check`; only `--live` touches the nodes.
 
 ## The calculated dry-run
 
 ### Capacity
 
-- **Default**: reads the node over SSH (`nvidia-smi`, `/proc/meminfo`,
-  checkpoints under `models_root`, running containers). Budget per card: card
-  memory less the reserve, less memory held on that card by processes outside
-  this project (anything not in a `kloudllm-*` container).
-- **`--offline`**: reads `gpu`, `cards` and `card_memory` from `nodes.yaml`
-  (`card_memory` required). Budget per card: card memory less the reserve.
+| Mode | Reads | Budget per card |
+|---|---|---|
+| default | The node over SSH | Card − reserve − memory used outside `kloudllm-*` |
+| `--offline` | `gpu`, `cards`, `card_memory` from `nodes.yaml` | Card memory − reserve |
 
-The reserve is 8% of the card, clamped to 1–8 GiB; on GB10 (unified memory,
-`nvidia-smi` reports `[N/A]`) it is 12 GiB of system RAM for the OS
-(`kloudllm/inventory.py::_UNIFIED_RESERVE_BYTES`).
+The default reads `nvidia-smi`, `/proc/meminfo`, checkpoints under
+`models_root` and running containers.
+
+Reserve: 8% of the card, clamped to 1–8 GiB. GB10 (unified memory): system
+RAM less 12 GiB (`kloudllm/inventory.py::_UNIFIED_RESERVE_BYTES`).
 
 ### Need per instance
 
@@ -41,41 +35,33 @@ KV       = (bytes per token x max_len + sliding bytes per sequence)
            x sessions x 1.10
 ```
 
-- Weights: measured on the node over SSH when the checkpoint is there, else
-  estimated from `config.json` (node, local cache under
-  `~/.cache/kloudllm/models`, or the Hub with `HF_TOKEN`); a catalogue
-  `weight` overrides both.
-- KV in the model's `--kv-cache-dtype` (fp8, else bf16), on KV-bearing layers
-  only; sliding-window layers cost a flat amount per sequence. `kv_shards` is `min(tensor_parallel, kv heads)`, 1 for MLA.
-- Activation: 10 GiB for a generate runner, 2 GiB for pooling, capped at 12% of
-  the card; a catalogue `activation` overrides.
-- Pooling and vllm-omni models hold no KV: weights plus activation.
-- `max_len` is the instance's, else the catalogue's, else the native context;
-  `sessions` is `concurrent_sessions` (instance, else catalogue, default 4).
+- **Weights**: measured on the node, else from `config.json` (node, local
+  `~/.cache/kloudllm/models`, or the Hub with `HF_TOKEN`); catalogue `weight`
+  overrides.
+- **KV**: in `--kv-cache-dtype` (fp8, else bf16), KV-bearing layers only;
+  sliding-window layers cost a flat amount per sequence.
+  `kv_shards = min(tensor_parallel, kv heads)`, 1 for MLA.
+- **Activation**: 10 GiB generate, 2 GiB pooling, capped at 12% of the card;
+  catalogue `activation` overrides.
+- Pooling and vllm-omni models: weights plus activation, no KV.
+- `max_len`: instance, else catalogue, else native. `sessions`:
+  `concurrent_sessions` (default 4).
 
 ### Charge
 
-Each vLLM instance is charged its `--gpu-memory-utilization` share of the card:
-the instance's `gpu_util`, else the catalogue's for the card class, else the estimate rounded up
-to 0.01 (0.05–0.95). vllm-omni instances are charged their need. An instance
-without `cards` is charged on cards `0..tensor_parallel-1`, as vLLM takes them
-with every card visible.
+- vLLM instance: its `gpu_util` share of the card (instance, else catalogue
+  for the class, else the estimate rounded up, 0.05–0.95).
+- vllm-omni instance: its need.
+- No `cards`: charged on cards `0..tensor_parallel-1`.
 
-Outcomes:
-
-- **A card's charges exceed its budget**: shown as
-  `✗ card N: ... charged, ... available`. The node does not fit; `apply`
-  refuses it without `--force`.
-- **Wrong card class or architecture, cards the node lacks, `max_len` above
-  native**: `✗` under the instance. The node does not fit.
-- **Weights missing**: `✗` for `apply` and `check --live`; a plain `check`,
-  run before the download, notes it as `· weights not downloaded yet`.
-- **A declared `gpu_util` below weights + activation + one `max_len`
-  sequence**: `✗` under the instance; vLLM would not start.
-- **A declared `gpu_util` below the estimate, above that floor**: a `·` note.
-  Fits; vLLM serves fewer concurrent sequences than assumed.
-- **No `cards` on a multi-card node**: a `·` note. Fits; takes card 0 (and
-  up).
+| Outcome | Mark | Fits |
+|---|---|---|
+| Card charges above budget | `✗` | No; `apply` needs `--force` |
+| Wrong class or arch, missing cards, `max_len` above native | `✗` | No |
+| Weights missing (`apply`, `check --live`) | `✗` | No; plain `check` only notes it |
+| `gpu_util` below weights + activation + one sequence | `✗` | No; vLLM would not start |
+| `gpu_util` below the estimate, above that floor | `·` | Yes; fewer concurrent sequences |
+| No `cards` on a multi-card node | `·` | Yes; takes card 0 up |
 
 ```
 $ KLOUDLLM_NODES_FILE=nodes.example.yaml \
@@ -90,64 +76,47 @@ $ KLOUDLLM_NODES_FILE=nodes.example.yaml \
   → fits
 ```
 
-`NEED` is the estimate, `TAKES` what the card is charged; `STATE` says
-`running` for an instance already up on the node.
-
-The exit status is 0 when every checked node fits, 1 otherwise.
+`NEED` is the estimate, `TAKES` the charge, `STATE` `running` if already up.
+Exit 0 when every node fits, else 1.
 
 ## The live check
 
-`check --live` starts the node's instances for real, measures them and removes
-them again:
+`check --live` starts the instances for real, measures, and removes them:
 
-1. The calculated dry-run runs first; a node that does not fit is skipped
-   unless `--force`.
-2. The target is the node itself, or another node with `--on <id>` (needs
-   `--node`): same cards, ports and flags, on a node that is free. A target
-   already serving `kloudllm-*` containers is refused; the check needs the
-   cards to itself.
-3. `compose.check.yml` is rendered under project `kloudllm-check`
-   (containers `kloudllm-check-<name>`, host ports +10000) and started.
-4. Waits for every `/health` (`--timeout`, 1800 s); a container that exits is
-   reported with the tail of its log.
-5. Reads the KV cache vLLM sized from `/metrics`
-   (`vllm:cache_config_info`: `num_gpu_blocks × block_size` tokens) and prints
-   concurrency as tokens / `max_len`.
-6. Sends one small request per instance (chat, embeddings, rerank, a second
-   of silence to transcription, a 512×512 picture); speech and image editing
-   are checked by health only. `--no-request` skips this.
-7. Removes the project and `compose.check.yml`, whatever happened; `--keep`
-   leaves it running.
-
-One line per instance: how long it took to become healthy, the KV cache in
-tokens and as sequences of `max_len`, and the request's result.
+1. Dry-run first; a node that does not fit is skipped unless `--force`.
+2. Target: the node, or `--on <id>` (with `--node`) for a free node with the
+   same cards. A target running `kloudllm-*` containers is refused.
+3. Project `kloudllm-check`: containers `kloudllm-check-<name>`, host ports
+   +10000.
+4. Waits for `/health` (`--timeout`, 1800 s); a crash prints its log tail.
+5. Reads the KV cache from `/metrics` (`vllm:cache_config_info`) and prints
+   it as tokens and as sequences of `max_len`.
+6. One small request per instance (chat, embeddings, rerank, 1 s of silence,
+   a 512×512 picture); speech and image edit: health only.
+   `--no-request` skips it.
+7. Removes everything; `--keep` leaves it running.
 
 ## The lineup
 
 | Model | Quant | Weights | Notes |
 |---|---|---:|---|
-| `qwen3.8-27b` | NVFP4 | **21.3 GiB** (measured) | Dense, vision, 262144 context, MTP 5 |
-| `qwen3.8-flash` | NVFP4 + FP8 table | **78.3 GiB** resident (measured) | MoE, 131072 context, MTP 2 |
-| `bge-m3` | BF16 | **~2 GiB** | Pooling, shares a card |
-| `bge-reranker-v2-m3` | BF16 | **2.1 GiB** (measured) | Pooling, shares a card |
-| `whisper-large-v3` | FP16 | **3.1 GiB** (measured) | 448-token decoder window |
-| `z-image-turbo` | BF16 | 24 GiB declared (~31 GB on disk) | vllm-omni, plus 2 GiB activation |
-| `qwen-image-2512` | BF16 | 53 GiB declared (~54 GB on disk) | vllm-omni, plus 2 GiB activation |
-| `qwen-image-edit-2511` | BF16 | 56 GiB declared (~58 GB on disk) | vllm-omni, plus 2 GiB activation |
-| `qwen3-tts` | BF16 | 4.5 GiB declared | vllm-omni, plus 5 GiB activation (its two stages) |
+| `qwen3.8-27b` | NVFP4 | **21.3 GiB** (measured) | Dense, vision, 262144 ctx, MTP 5 |
+| `qwen3.8-flash` | NVFP4 + FP8 table | **78.3 GiB** resident (measured) | MoE, 131072 ctx, MTP 2; 124 GB on disk |
+| `bge-m3` | BF16 | **~2 GiB** | Pooling |
+| `bge-reranker-v2-m3` | BF16 | **2.1 GiB** (measured) | Pooling |
+| `whisper-large-v3` | FP16 | **3.1 GiB** (measured) | 448-token decoder |
+| `z-image-turbo` | BF16 | 24 GiB declared | vllm-omni, +2 GiB activation; ~31 GB on disk |
+| `qwen-image-2512` | BF16 | 53 GiB declared | vllm-omni, +2 GiB activation; ~54 GB on disk |
+| `qwen-image-edit-2511` | BF16 | 56 GiB declared | vllm-omni, +2 GiB activation; ~58 GB on disk |
+| `qwen3-tts` | BF16 | 4.5 GiB declared | vllm-omni, +5 GiB activation |
 
-- `qwen3.8-flash` is an NVFP4 body with an FP8 PLE table, 124 GB on disk. It
-  takes a GB10 (util 0.81) or an RTX PRO 6000 (util 0.92) to itself.
-- NVFP4, FP8 and BF16/FP16 execute on every supported card (GB10, RTX 5090,
-  RTX PRO 5000, RTX PRO 6000).
-- Flash-Next declares its `weight`: its 48 GiB FP8 PLE table is outside the GPU
-  budget, mapped from the checkpoint files on GB10 (page cache) and pinned in
-  host RAM on a discrete card.
-- Overestimating a weight fails a fit that would work; underestimating
-  produces an OOM at startup. The live check settles it.
-- `qwen3-tts` passes `gpu_memory_utilization` 0.06 and 0.04 to its two stages
-  through `--stage-overrides` (5.7 + 3.8 GiB on a 95.6 GiB card); the fractions
-  are of the card, so on a smaller card raise them in the instance's `args`.
+- `qwen3.8-flash` takes a GB10 (util 0.81) or RTX PRO 6000 (0.92) alone; its
+  48 GiB PLE table is outside the GPU budget.
+- `qwen3-tts` sets `gpu_memory_utilization` 0.06 / 0.04 for its two stages
+  (`--stage-overrides`, fractions of a 95.6 GiB card); raise them in `args`
+  on smaller cards.
+- An overestimated weight fails a fit that would work; an underestimated one
+  OOMs at start. The live check settles it.
 
 ## KV cost
 
@@ -156,52 +125,41 @@ tokens and as sequences of `max_len`, and the request's result.
 | `qwen3.8-27b` | **32 KiB** (16 of 64 layers) | 4.0 GiB | 8.0 GiB |
 | `qwen3.8-flash` | **12 KiB** (12 of 48 layers) | 1.5 GiB | 3.0 GiB |
 
-Measured on GB10, from vLLM's KV cache size:
+Measured on GB10:
 
 | Model | util | KV tokens | Concurrency |
 |---|---:|---:|---|
-| `qwen3.8-27b` | 0.56 | 993K | **3.8** sessions at 256K (MTP 5) |
-| `qwen3.8-flash` | 0.81 | 773K | **5.9** sessions at 128K (MTP 2) |
+| `qwen3.8-27b` | 0.56 | 993K | **3.8** sessions at 256K |
+| `qwen3.8-flash` | 0.81 | 773K | **5.9** sessions at 128K |
 
-At util 0.81, `qwen3.8-flash` leaves about 15 GB of node memory for the PLE
-page cache.
-
-KV is what remains of `gpu_util × card` after weights and runtime overhead.
-Measured on GB10 for `qwen3.8-27b` at util 0.56: budget 68.1 GiB, weights
-21.3 GiB, KV 30.3 GiB, overhead 16.5 GiB with the MTP draft head and its KV.
-`qwen3.8-flash` measured 6 GiB of overhead (non-torch 2.6, activation 3.0, CUDA
-graph 0.4), its declared `activation`.
-
-If the utilisation of co-resident containers sums past 1.0, whichever starts
-last gets only the remainder; on unified memory the OS and page cache need
-their share too. The dry-run's per-card sum is what prevents it.
+- `qwen3.8-27b` at 0.56: budget 68.1 GiB = weights 21.3 + KV 30.3 +
+  overhead 16.5 (incl. MTP head).
+- `qwen3.8-flash`: 6 GiB overhead (its declared `activation`); leaves ~15 GB
+  of node memory for the PLE page cache.
+- Co-resident `gpu_util` past 1.0: the last to start gets the remainder. The
+  dry-run's per-card sum prevents it.
 
 ## Per card class
 
-For `qwen3.8-27b` at the native 262144, the need is weights + activation +
-8.8 GiB of KV per concurrent session.
+`qwen3.8-27b` at 262144 needs weights + activation + 8.8 GiB per session.
 
 | Card | Memory | `qwen3.8-27b` | `qwen3.8-flash` |
 |---|---:|---|---|
-| RTX 5090 | 32 G | ✗ at 256K | ✗ |
+| RTX 5090 | 32 G | ✗ at 256K (29.4 GiB budget, 33.9 GiB need) | ✗ |
 | RTX PRO 5000 | 48 G | ○ 1 session (`concurrent_sessions: 1`) | ✗ |
 | RTX PRO 6000 | 96 G | ○ 4 sessions | ○ alone, 2 sessions |
 | GB10 | 128 G (unified) | ○ 4 sessions | ○ alone, 8 sessions |
 
-- **RTX 5090**: 29.4 GiB of budget against a 33.9 GiB need for one session;
-  use a shorter `max_len`. Retrieval and transcription fit.
-- **GB10**: the budget is system RAM less the 12 GiB reserve.
+All four run NVFP4, FP8 and BF16/FP16. Retrieval and transcription fit
+everywhere.
 
 ### Several cards
 
-Each instance pins its cards with `cards: [..]`. Compose uses them twice: as
-the `device_ids` of the container's GPU reservation, which decides the cards,
-and as `NVIDIA_VISIBLE_DEVICES`. The reservation has to carry them: Docker's
-nvidia driver sets `NVIDIA_VISIBLE_DEVICES` from the reservation after the
-service's own environment, so a `count: all` reservation hands every card to
-the container. An instance without `cards` gets `count: all`.
+Pin each instance with `cards: [..]`; it becomes the GPU reservation's
+`device_ids` and `NVIDIA_VISIBLE_DEVICES`. Without `cards` the reservation
+is `count: all` and the container sees every card.
 
-A two-card 96 GiB image node, as in `nodes.example.yaml`:
+Two-card 96 GiB image node (`nodes.example.yaml`):
 
 | Card | Holds | Charged |
 |---|---|---:|
@@ -210,33 +168,29 @@ A two-card 96 GiB image node, as in `nodes.example.yaml`:
 
 ## Tuning
 
-Per instance in `nodes.yaml`, over the catalogue:
+Per instance in `nodes.yaml`:
 
 | Field | Effect |
 |---|---|
-| `gpu_util` | `--gpu-memory-utilization`; what the card is charged |
-| `max_len` | `--max-model-len`; LiteLLM reads it as `max_input_tokens` |
-| `concurrent_sessions` | Sessions the estimate assumes; does not limit vLLM |
-| `args` | e.g. `[--max-num-seqs, "64"]` after the catalogue's flags |
+| `gpu_util` | `--gpu-memory-utilization`; the card's charge |
+| `max_len` | `--max-model-len`; becomes `max_input_tokens` |
+| `concurrent_sessions` | Sessions the estimate assumes; no limit on vLLM |
+| `args` | e.g. `[--max-num-seqs, "64"]`, after the catalogue's |
 
-The catalogue sets for `qwen3.8-27b`: `--max-num-batched-tokens 16384` (the
-vision mm-budget's lower bound), `--max-num-seqs 128` (the hybrid conv-state
-cache bounds CUDA-graph capture; unset, capture OOMs), MTP 5; for
-`qwen3.8-flash`: `--max-num-seqs 16`, matching its `max_inflight`, MTP 2.
-Health-check `start_period` is 600 s for the 27B, 1500 s for Flash-Next (it
-loads in about 15 minutes) and 120 s for pooling and transcription;
-`unhealthy` inside that window is normal.
+Catalogue flags: `qwen3.8-27b` `--max-num-batched-tokens 16384`,
+`--max-num-seqs 128` (needed for CUDA-graph capture), MTP 5;
+`qwen3.8-flash` `--max-num-seqs 16`, MTP 2.
 
 ## Throughput
 
-Measured on GB10, warm, 400-token generations:
+Measured on GB10, warm, 400-token generations, `qwen3.8-27b`:
 
-| Model | Condition | tok/s |
-|---|---|---:|
-| `qwen3.8-27b` | Single stream, prose, MTP 5 | 15 |
-| `qwen3.8-27b` | Single stream, code, MTP 5 | 24 |
-| `qwen3.8-27b` | Single stream, no speculation | 11 |
-| `qwen3.8-27b` | 4 / 8 / 16 concurrent requests, aggregate | 45 / 81 / 141 |
+| Condition | tok/s |
+|---|---:|
+| Single stream, prose, MTP 5 | 15 |
+| Single stream, code, MTP 5 | 24 |
+| Single stream, no speculation | 11 |
+| 4 / 8 / 16 concurrent, aggregate | 45 / 81 / 141 |
 
-One instance batches; a second instance on the same card adds only a second
-copy of the weights. Utilisation sets KV capacity, not speed.
+One instance batches; a second on the same card only duplicates weights.
+`gpu_util` sets KV capacity, not speed.
