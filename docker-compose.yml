@@ -67,6 +67,7 @@ services:
       PORTAL_PUBLIC_URL: ${PORTAL_PUBLIC_URL:-}
       PORTAL_KEY_CONTACT: ${PORTAL_KEY_CONTACT:-}
       PORTAL_TITLE: ${PORTAL_TITLE:-KloudLLM}
+      PORTAL_STATUS_TTL: ${PORTAL_STATUS_TTL:-5}
       # Same caps as the gate
       CONCURRENCY_GATE_CAPS: ${CONCURRENCY_GATE_CAPS:-}
     healthcheck:

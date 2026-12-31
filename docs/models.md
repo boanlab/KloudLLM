@@ -75,6 +75,7 @@ Runners `image` and `speech` run on vllm-omni, the rest on vLLM.
 ## Deploying
 
 ```bash
+./scripts/setup.sh deploy qwen3.8-27b --dry-run  # fit only, nothing changed
 ./scripts/setup.sh deploy qwen3.8-27b bge-m3     # anywhere it fits
 ./scripts/setup.sh deploy whisper-large-v3 --node 12
 ./scripts/setup.sh undeploy bge-m3               # every node, or --node
@@ -92,14 +93,21 @@ Runners `image` and `speech` run on vllm-omni, the rest on vLLM.
 4. Writes `nodes.yaml`, downloads the weights, applies the node, registers
    the model with LiteLLM. A failed download restores `nodes.yaml`.
 
-A model already deployed is skipped; `--node` adds another copy there.
+- `--dry-run` stops after step 3: the node, card, memory charged and left,
+  or per node why it does not fit.
+- Weights come from Hugging Face (`hf_repo`) into the node's `models_root`;
+  gated repositories need `HF_TOKEN` in `.env`. A rerun resumes them.
+- A model already deployed is applied again (the way to retry a failed
+  start); `--node <other node>` adds a copy on that node.
+
 `undeploy` stops the instances and unregisters them.
 
 ## nodes.yaml
 
 `setup.sh nodes add/remove`, `deploy` and `undeploy` write it (comments are
-not kept; the previous file is `nodes.yaml.bak`). Hand edits take effect with
-`nodes check` and `nodes apply`.
+not kept; the previous file is `nodes.yaml.bak`). After a hand edit:
+`nodes apply` (it checks the fit first); examples in
+[operations](operations.md#changing-a-deployed-model).
 
 ```yaml
 defaults:
@@ -107,7 +115,8 @@ defaults:
   models_root: /var/lib/vllm/models
 
 nodes:
-  - host: ops@10.0.0.11    # SSH target
+  - id: '11'               # written by nodes add
+    host: ops@10.0.0.11    # SSH target
     gpu: pro6000           # for check --offline; probed otherwise
     cards: 1
     card_memory: 95.6GiB
@@ -120,7 +129,8 @@ nodes:
 
 | Node field | Effect |
 |---|---|
-| `host` | SSH target; node id is the last octet or short hostname |
+| `id` | `--node` name; set when added (last octet or hostname) |
+| `host` | SSH target |
 | `address` | What the containers call; default `host` minus `user@` |
 | `gpu`, `cards`, `card_memory` | Card class, count, memory per card, for `check --offline` |
 | `models` | Instances: an id, or a mapping (below) |
@@ -144,32 +154,28 @@ with `tensor_parallel` or the card count are errors.
 
 ### What apply does
 
-`./scripts/setup.sh nodes apply` (`python3 -m kloudllm apply`):
+`./scripts/setup.sh nodes apply [--node <id>]`:
 
-1. Dry-run on every node; a node that does not fit stops the apply unless
-   `--force` ([GPU memory](gpu-memory.md)). A node unreachable over SSH is
+1. Checks the fit on every node; a node that does not fit stops the apply
+   unless `--force` ([GPU memory](gpu-memory.md)). Unreachable nodes are
    skipped.
-2. Confirmation (`-y`, or `YES=1` through `setup.sh`).
-3. Per node: writes `compose.node.yml` into `remote_dir`, sets
-   `NODE_API_KEY` in the node's `.env`, runs
-   `docker compose -p kloudllm-node -f compose.node.yml up -d --remove-orphans --pull missing`
-   (`down --remove-orphans` when no instances are left) and waits for every
-   `/health` (`--wait`; default the longest `start_period` + 120 s).
-4. Writes `NODE_ENDPOINTS`, `NODE_IMAGE_ENDPOINTS`, `NODE_HOSTS` into `.env`.
-5. Through `setup.sh`: waits for the servers, regenerates the LiteLLM config,
-   restarts LiteLLM if it changed.
+2. Asks for confirmation (`-y`, or `YES=1`).
+3. Per node: writes `compose.node.yml` into `remote_dir`, starts, restarts or
+   removes the instances and waits for their `/health`.
+4. Writes the endpoint keys into `.env`, regenerates the LiteLLM config and
+   restarts what changed.
 
 Exit 3: applied, but a node failed or was skipped
 ([troubleshooting](troubleshooting.md#nodes-apply-reports-failures)).
-vLLM instances run `kloudllm-vllm:local`, vllm-omni ones `VLLM_OMNI_IMAGE`.
-`python3 -m kloudllm render --node <id>` prints the file without applying.
+`python3 -m kloudllm render --node <id>` prints the compose file without
+applying.
 
 ### Adding a model
 
 1. An entry in `kloudllm/models.yaml`: `id`, `hf_repo`, a free `port`,
    `runner`, `args` (vllm-omni also `weight`).
-2. `./scripts/setup.sh deploy <id>`; `nodes check --live --node <n>`
-   starts it once and measures it first, if wanted.
+2. `./scripts/setup.sh deploy <id> --dry-run` for the calculated fit, then
+   `deploy <id>`; a measured run: [live check](gpu-memory.md#the-live-check).
 
 ## What LiteLLM registers
 
@@ -177,10 +183,12 @@ vLLM instances run `kloudllm-vllm:local`, vllm-omni ones `VLLM_OMNI_IMAGE`.
 
 | Key | Written by | Holds |
 |---|---|---|
-| `NODE_ENDPOINTS` | `nodes apply` | Non-image instances, `id=URL` |
-| `NODE_IMAGE_ENDPOINTS` | `nodes apply` | Image instances, `id=URL` |
-| `VLLM_ENDPOINTS` | you | vLLM servers: `id=URL`, or a bare URL (asked what it serves) |
+| `NODE_ENDPOINTS` | `setup.sh` | Non-image instances, `id=URL` |
+| `NODE_IMAGE_ENDPOINTS` | `setup.sh` | Image instances, `id=URL` |
+| `VLLM_ENDPOINTS` | you | vLLM servers: `id=URL` or a bare URL |
 | `IMAGE_ENDPOINTS` | you | vllm-omni image servers, `id=URL` |
+
+A bare URL is asked what it serves.
 
 One deployment per server under `local/<id>`, with
 `api_key: os.environ/NODE_API_KEY` and zero cost:
@@ -207,9 +215,9 @@ One deployment per server under `local/<id>`, with
 - `general_settings.store_prompts_in_spend_logs: false` is enforced on every
   run: usage and cost are logged, prompts and responses are not.
 
-LiteLLM reads its config only at start. `setup.sh up`, `all`, `config` and
-`nodes apply` restart it when the file changed; after a manual run,
-`docker compose restart litellm`.
+LiteLLM reads its config only at start. `setup.sh` restarts it when the file
+changed; after a manual `gen-litellm-config.sh`, `docker compose restart
+litellm`.
 
 ## OpenRouter
 
@@ -219,10 +227,10 @@ Needs `OPENROUTER_API_KEY`. Lists in `scripts/lib.sh`:
 |---|---|---|
 | `<PROVIDER>_MODELS` | Commercial chat, `<provider>/<id>` | `/v1/chat/completions` |
 | `OR_IMAGE_MODELS` | Image generation | `/v1/chat/completions` |
-| `OR_IMAGES_API_MODELS` | `qwen/qwen-image-2.1-turbo`, `qwen/qwen-image-3-pro` | `/v1/images/generations` |
+| `OR_IMAGES_API_MODELS` | Image generation (Qwen) | `/v1/images/generations` |
 | `OR_AUDIO_MODELS` | Audio generation (streaming) | `/v1/chat/completions` |
-| `OR_SPEECH_MODELS` | `qwen/qwen-audio-3.1-tts-next` | `/v1/audio/speech` |
-| `OR_RERANK_MODELS` | `qwen/qwen3-reranker-8b` | `/v1/rerank` |
+| `OR_SPEECH_MODELS` | Speech | `/v1/audio/speech` |
+| `OR_RERANK_MODELS` | Rerank | `/v1/rerank` |
 
 - **Providers**: `OPENAI`, `ANTHROPIC`, `GOOGLE`, `XAI`, `PERPLEXITY`,
   `MISTRALAI`, `META_LLAMA`, `NVIDIA`, `DEEPSEEK`, `ZAI`, `MOONSHOTAI`,
@@ -292,14 +300,18 @@ Off by default. Set in `.env` (or the shell), then `./scripts/setup.sh config`.
 
 | Setting | Effect |
 |---|---|
-| `OR_OPEN_WEIGHT_POLICY=strict` | Open-weight models only on ZDR endpoints with known quant |
-| `OR_PROVIDER_PIN=moonshotai/kimi-k3=Wafer` | `provider.order`, `allow_fallbacks: false`, no `:floor` |
-| `OR_ZDR_ONLY=1` | `provider.zdr: true` everywhere; no-ZDR models left out |
+| `OR_OPEN_WEIGHT_POLICY=strict` | Open-weight: ZDR, known quant only |
+| `OR_PROVIDER_PIN=<model>=<provider>` | Fixed provider, no fallback |
+| `OR_ZDR_ONLY=1` | ZDR everywhere; others left out |
 
 - Strict: a model with no such endpoint is left out (logged). It sends
   `provider` with `zdr: true`, `quantizations: [...]`,
   `allow_fallbacks: true`; closed models are unaffected.
-- An ineligible pin is ignored with a warning.
+- Pin: sends `provider.order` with `allow_fallbacks: false` and drops
+  `:floor`, e.g. `moonshotai/kimi-k3=Wafer`; an ineligible pin is ignored
+  with a warning.
+- ZDR only: `provider.zdr: true` on every model; models without a ZDR
+  endpoint are left out.
 - Recorded per model: `kloudllm_run_policy`, `kloudllm_provider_pinned`,
   `kloudllm_quantization`, `kloudllm_zdr`, at generation time; regenerate
   after a provider changes.
@@ -313,8 +325,7 @@ scripts/or-endpoints.sh --all 'z-ai/*'     # include ineligible ones
 `or-endpoints.sh` is read-only and needs no key; confirm a result on the
 OpenRouter model page before relying on it.
 
-`callbacks/provider_echo.py` keeps the answering provider's name in streamed
-responses (LiteLLM's parser drops it).
+Streamed responses keep the answering provider's name.
 
 ### Commercial defaults
 

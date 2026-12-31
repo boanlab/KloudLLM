@@ -24,10 +24,13 @@ pooling and transcription, 600 s for `qwen3.8-27b`, 1500 s for
 | `no key login to <host>` | `ssh-copy-id <host>` once, then rerun |
 | `no passwordless sudo` | Run the printed `sudoers.d` command, then rerun |
 | `no working NVIDIA driver` | Install the R580+ driver, reboot, rerun |
-| `missing ...; no apt-get` | Install the listed packages by hand (non-Debian node) |
-| `<model>: fits on no node` | `undeploy` something, or add a node |
-| `<model>: already on <node>` | Deployed; `--node <other>` adds a second copy |
+| `missing: ... no apt-get` | Install them by hand (non-Debian node), rerun |
+| `docker is not usable in this shell` | Log out and in (`newgrp docker`), rerun |
+| `<model>: fits on no node` | See the per-node reason; `undeploy` or add a node |
+| `<model> on <node>: applied again` | Deployed; `--node <other>` adds a copy |
 | `download failed on <node>` | Rerun `deploy`; the download resumes |
+| `<node>: not started` | Fix the cause above, rerun the same `deploy` |
+| `firewall --allow <orchestrator IPv4>` | IPv6 SSH: rerun with `--allow <IPv4>` |
 
 ## nodes check says it does not fit
 
@@ -56,8 +59,7 @@ reality disagree, `nodes check --live --node <id>` settles it.
 
 ```bash
 ./scripts/setup.sh nodes status --node <id>
-ssh <node> 'cd KloudLLM && docker compose -p kloudllm-node \
-  -f compose.node.yml logs --tail 100 <name>'
+./scripts/setup.sh nodes logs --node <id> <name>
 ```
 
 ## Container restart loop
@@ -87,7 +89,7 @@ sudo dmesg -T | grep -iE "nvrm|oom" | tail -10
 |---|---|
 | `_initialize_kv_caches` fails | Raise `gpu_util`; `nodes check`, `nodes apply` |
 | `exceeds available Mamba cache blocks` | Lower `--max-num-seqs` in `args` |
-| `ModuleNotFoundError: 'pytest'` | `./scripts/node.sh install --reinstall` |
+| `ModuleNotFoundError: 'pytest'` | `nodes install --reinstall`, `nodes apply` |
 | `NVRM: Out of memory` (dmesg, GB10) | Drop caches (below); shrink instances if it recurs |
 | OS killer during weight load | RAM below the weights; stop other containers |
 | `CUDA out of memory`, all on GPU 0 | Give each instance its `cards` |
@@ -119,8 +121,7 @@ docker logs -t kloudllm-litellm 2>&1 \
 sar -W    # pswpin/s at the same time
 ```
 
-Workers run under gunicorn (`--run_gunicorn`, 600 s heartbeat), which rides
-out short stalls; keep the host out of swap
+Workers ride out short stalls; keep the host out of swap
 ([Swap thrash](#swap-thrash-mid-stream-stall)). `reading: context canceled`
 is the client closing first.
 
@@ -145,7 +146,7 @@ docker logs --tail 50 kloudllm-litellm
 curl -sf http://localhost:8080/litellm/health/liveliness   # 200
 ```
 
-- `LITELLM_MASTER_KEY` empty: `gen-env.sh --fill`.
+- `LITELLM_MASTER_KEY` empty: rerun `setup.sh up` (it fills `.env`).
 - Database migration failed: `docker logs kloudllm-litellm-db`.
 - `:8000` is not published; use the gateway.
 - `manage.sh` from another host: `LITELLM_URL=http://<host>:<GATEWAY_PORT>/litellm`.
@@ -180,7 +181,7 @@ the KV. `CONCURRENCY_GATE_DEBUG=1` logs the gate.
 ## /metrics answers 401
 
 Missing `X-Metrics-Key`, or the gateway holds another `METRICS_KEY`. After
-changing it: `docker compose up -d --no-deps --force-recreate gateway`.
+changing it: `setup.sh up` ([rotating secrets](operations.md#rotating-secrets)).
 
 ## Diagnostic helpers
 
@@ -200,17 +201,5 @@ changing it: `docker compose up -d --no-deps --force-recreate gateway`.
 
 ## Starting over (destructive)
 
-```bash
-./scripts/setup.sh clean        # containers and ./data
-./scripts/gen-env.sh --force
-./scripts/setup.sh all
-```
-
-Back up first; this cannot be undone:
-
-- `./data/litellm/postgres`: keys, teams, users, spend.
-- `./data/ledger`: plaintext keys (`keys.json`; LiteLLM keeps only hashes)
-  and `topups.json`.
-
-`clean` leaves the GPU nodes alone; `./scripts/node.sh down` on a node stops
-its instances.
+See [operations](operations.md#starting-over-destructive) and back up first
+([backup](operations.md#backup)).

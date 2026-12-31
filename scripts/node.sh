@@ -5,24 +5,30 @@
 # decided on the orchestrator (`python3 -m kloudllm apply` writes compose.node.yml).
 #
 # Commands
-#   install [--image <tag>] [--omni-image <tag>] [--no-omni] [--no-exporter] [--reinstall]
+#   install [--image <tag>] [--omni-image <tag>] [--unpin] [--no-omni] [--no-exporter] [--reinstall]
 #                         GPU runtime check, vLLM image (pull + this repo's layer),
-#                         vllm-omni image, model directory, gpu-exporter
+#                         vllm-omni image, model directory, gpu-exporter;
+#                         --image/--omni-image pin a version, --unpin follows the repo again
 #   download <id>... | --all
 #                         weights of catalogued models (kloudllm/models.yaml)
 #   models                the catalogue, with what is downloaded here
+#   prune [--keep <id,...>] [-y]
+#                         weights outside --keep and superseded vLLM images;
+#                         listed only, -y deletes
 #   up [name...]          start compose.node.yml (every instance, or those named)
 #   down                  stop and remove the instances
 #   restart [name...]     restart instances
 #   logs [name]           follow logs
 #   status                instances, health, cards; gpu-exporter
 #   exporter up|down      the hardware metrics container alone
-#   firewall --allow <ip> [--ports 8000:9999] [--gateway-port <port>]
-#                         model and exporter ports reachable from <ip> only
-#                         (DOCKER-USER); --gateway-port on an orchestrator node
+#   firewall --allow <ip> [--ports 8000:19999] [--gateway-port <port>] | --refresh | --remove
+#                         model, live-check and exporter ports reachable from
+#                         <ip> and this node's containers only (DOCKER-USER);
+#                         --gateway-port on an orchestrator node; --refresh
+#                         rewrites existing rules for the address they allow
 #
 # Environment (shell, then the node's .env)
-#   VLLM_BASE_IMAGE   upstream vLLM image (recorded by install --image)
+#   VLLM_BASE_IMAGE   upstream vLLM image (pinned by install --image; empty: the repo's)
 #   VLLM_OMNI_IMAGE   vllm-omni image (recorded by install --omni-image)
 #   VLLM_MODELS_ROOT  model storage (default /var/lib/vllm/models)
 #   HF_TOKEN          gated repositories
@@ -39,9 +45,16 @@ NODE_COMPOSE="${PROJECT_DIR}/compose.node.yml"
 NODE_PROJECT=kloudllm-node
 EXPORTER_COMPOSE="${PROJECT_DIR}/docker-compose.gpu-exporter.yml"
 VLLM_IMAGE_LOCAL="kloudllm-vllm:local"
-OMNI_IMAGE_DEFAULT="vllm/vllm-omni:v0.30.0"
+# One definition, in the compose renderer
+OMNI_IMAGE_DEFAULT="$(sed -n 's/^OMNI_IMAGE = "\${VLLM_OMNI_IMAGE:-\(.*\)}"$/\1/p' "${PROJECT_DIR}/kloudllm/compose.py")"
 
 usage() { sed -n '2,/^[^#]/p' "$0" | sed -n 's/^# \{0,1\}//p'; exit "${1:-1}"; }
+
+# Keys removed from the node's .env
+env_del() {
+  [[ -f "$ENV_FILE" ]] || return 0
+  local k; for k in "$@"; do sed -i "/^${k}=/d" "$ENV_FILE"; done
+}
 
 # ───────────────────────── catalogue ─────────────────────────
 
@@ -68,8 +81,9 @@ load_catalog() {
   done <<<"$rows"
 }
 
-# Unfinished-download marker
+# Unfinished-download marker; a finished download keeps OWN_MARKER (prune's proof)
 PARTIAL_MARKER=".kloudllm-downloading"
+OWN_MARKER=".kloudllm-weights"
 
 # Weight completeness: indexed shards, else safetensors, else .bin
 weights_complete() {
@@ -95,7 +109,7 @@ weights_complete() {
 # ───────────────────────── install ─────────────────────────
 
 cmd_install() {
-  local reinstall=0 image="" omni_image="" omni=1 exporter=1
+  local reinstall=0 image="" omni_image="" omni=1 exporter=1 unpin=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --reinstall)   reinstall=1; shift ;;
@@ -103,9 +117,12 @@ cmd_install() {
       --omni-image)  omni_image="$2"; shift 2 ;;
       --no-omni)     omni=0; shift ;;
       --no-exporter) exporter=0; shift ;;
+      --unpin)       unpin=1; shift ;;
       *) err "unknown option: $1"; usage ;;
     esac
   done
+  (( unpin && ${#image} + ${#omni_image} )) && { err "--unpin or --image/--omni-image, not both"; exit 2; }
+  [[ -n "$OMNI_IMAGE_DEFAULT" ]] || { err "no vllm-omni default in kloudllm/compose.py"; exit 1; }
   [[ -f "$ENV_FILE" ]] || { cp "${PROJECT_DIR}/.env.node.example" "$ENV_FILE" && chmod 600 "$ENV_FILE"; }
 
   hdr "0. Environment"
@@ -130,6 +147,16 @@ cmd_install() {
     exit 1
   fi
 
+  # Images follow the repo unless pinned with --image / --omni-image; a value
+  # recorded without the pin mark (older installs) is dropped
+  if (( unpin )) || [[ -z "$image" && "$(env_get VLLM_IMAGE_PINNED)" != 1 ]]; then
+    [[ -n "$(env_get VLLM_BASE_IMAGE)" ]] && info "VLLM_BASE_IMAGE $(env_get VLLM_BASE_IMAGE) unpinned"
+    env_del VLLM_BASE_IMAGE VLLM_IMAGE_PINNED
+  fi
+  if (( unpin )) || [[ -z "$omni_image" && "$(env_get VLLM_OMNI_PINNED)" != 1 ]]; then
+    env_del VLLM_OMNI_IMAGE VLLM_OMNI_PINNED
+  fi
+
   hdr "2. vLLM image"
   local base; base="${image:-${VLLM_BASE_IMAGE:-$(env_get VLLM_BASE_IMAGE)}}"
   base="${base:-$(vllm_default_image)}"
@@ -152,7 +179,8 @@ cmd_install() {
   else
     env_set VLLM_IMAGE "$VLLM_IMAGE_LOCAL"
   fi
-  env_set VLLM_BASE_IMAGE "$base"
+  # Recorded only when chosen: otherwise the repo's default, which upgrades move
+  if [[ -n "$image" ]]; then env_set VLLM_BASE_IMAGE "$image"; env_set VLLM_IMAGE_PINNED 1; fi
   [[ -n "$digest" ]] && env_set VLLM_BASE_DIGEST "$digest"
   # Driver vs image CUDA check
   local cuda_err
@@ -171,7 +199,7 @@ cmd_install() {
     if (( reinstall )) || ! docker image inspect "$oimg" &>/dev/null; then
       docker pull "$oimg"
     fi
-    env_set VLLM_OMNI_IMAGE "$oimg"
+    if [[ -n "$omni_image" ]]; then env_set VLLM_OMNI_IMAGE "$omni_image"; env_set VLLM_OMNI_PINNED 1; fi
     ok "$oimg"
   fi
 
@@ -209,6 +237,7 @@ pull_one() {
   hdr "$id → $repo"
   echo "  dest: $dest"
   if [[ ! -f "$dest/$PARTIAL_MARKER" ]] && weights_complete "$dest"; then
+    touch "$dest/$OWN_MARKER" 2>/dev/null || true
     ok "already downloaded ($(du -sh "$dest" | cut -f1)) — delete the directory to re-download"
     return 0
   fi
@@ -231,6 +260,7 @@ pull_one() {
   fi
   weights_complete "$dest" || { err "incomplete download: $dest — re-run to resume"; return 1; }
   rm -f "$dest/$PARTIAL_MARKER"
+  touch "$dest/$OWN_MARKER"
   ok "received $(du -sh "$dest" | cut -f1)"
 }
 
@@ -262,6 +292,55 @@ cmd_models() {
     elif [[ -f "$d/config.json" || -f "$d/model_index.json" ]]; then here="$(du -sh "$d" | cut -f1)"; fi
     printf "  %-22s %-14s %-44s %s\n" "$id" "${CAT_RUNNER[$id]}" "${CAT_REPO[$id]}" "$here"
   done
+}
+
+# Weights not kept and superseded upstream images; a list unless -y
+cmd_prune() {
+  local keep="" yes=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --keep) keep="${2:-}"; shift 2 ;;
+      -y|--yes) yes=1; shift ;;
+      *) err "prune [--keep <id,...>] [-y]"; exit 2 ;;
+    esac
+  done
+  load_catalog
+  local -A kept=()
+  local id d img list=()
+  IFS=, read -r -a list <<<"$keep"
+  for id in "${list[@]}"; do [[ -n "$id" ]] && kept[$id]=1; done
+  local dirs=() imgs=() others=()
+  local -A known=()
+  for id in "${CAT_IDS[@]}"; do
+    known[${CAT_DIR[$id]}]=1
+    [[ -n "${kept[$id]:-}" ]] && continue
+    d="${VLLM_MODELS_ROOT}/${CAT_DIR[$id]}"
+    [[ -d "$d" ]] && dirs+=("$d")
+  done
+  # Directories of models no longer in models.yaml: deleted only when this script downloaded them
+  for d in "$VLLM_MODELS_ROOT"/*/; do
+    d="${d%/}"
+    [[ -d "$d" && -z "${known[${d##*/}]:-}" ]] || continue
+    if [[ -f "$d/$OWN_MARKER" || -f "$d/$PARTIAL_MARKER" ]]; then dirs+=("$d")
+    elif [[ -f "$d/config.json" || -f "$d/model_index.json" ]]; then others+=("$d"); fi
+  done
+  local base omni used
+  base="$(env_get VLLM_BASE_IMAGE)"; base="${base:-$(vllm_default_image)}"
+  omni="$(env_get VLLM_OMNI_IMAGE)"; omni="${omni:-$OMNI_IMAGE_DEFAULT}"
+  used="$(docker ps -a --format '{{.Image}}')"
+  while read -r img; do
+    [[ -z "$img" || "$img" == "$base" || "$img" == "$omni" ]] && continue
+    grep -qxF "$img" <<<"$used" || imgs+=("$img")
+  done < <(docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^vllm/vllm-(openai|omni):' || true)
+  for d in "${others[@]}"; do echo "  kept     $(du -sh "$d" 2>/dev/null | cut -f1)  $d (not downloaded by setup.sh; delete by hand)"; done
+  if (( ${#dirs[@]} + ${#imgs[@]} == 0 )); then ok "nothing to prune"; return 0; fi
+  for d in "${dirs[@]}"; do echo "  weights  $(du -sh "$d" 2>/dev/null | cut -f1)  $d"; done
+  for img in "${imgs[@]}"; do echo "  image    $img"; done
+  (( yes )) || { echo "  → nothing deleted; -y deletes these"; return 0; }
+  for d in "${dirs[@]}"; do rm -rf "$d" 2>/dev/null || sudo -n rm -rf "$d"; done
+  for img in "${imgs[@]}"; do docker rmi "$img" >/dev/null || warn "could not remove $img"; done
+  docker image prune -f >/dev/null
+  ok "pruned"
 }
 
 # ───────────────────────── containers ─────────────────────────
@@ -299,42 +378,77 @@ cmd_status() {
   printf "  %-32s %s\n" gpu-exporter "$(docker inspect kloudllm-gpu-exporter --format '{{.State.Status}}' 2>/dev/null || echo missing)"
 }
 
-# DOCKER-USER rules, re-inserted in order: RETURN rules above the DROP
+# DOCKER-USER rules, tagged "kloudllm", re-inserted in order: RETURN rules above the DROP;
+# the untagged rules of earlier versions are removed too
 cmd_firewall() {
-  local allow="" ports="8000:9999" gateway=""
+  local allow="" ports="8000:19999" gateway="" remove=0 refresh=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --allow) allow="${2:-}"; shift 2 ;;
+      --refresh) refresh=1; shift ;;
       --ports) ports="${2:-}"; shift 2 ;;
       --gateway-port) gateway="${2:-}"; shift 2 ;;
+      --remove) remove=1; shift ;;
       *) err "firewall: unknown option $1"; exit 2 ;;
     esac
   done
-  [[ "$allow" =~ ^[0-9a-fA-F.:]+$ ]] || { err "firewall --allow <orchestrator IP>"; exit 2; }
-  [[ "$ports" =~ ^[0-9]+:[0-9]+$ ]] || { err "firewall --ports <first>:<last>"; exit 2; }
   command -v iptables &>/dev/null || { err "iptables not found"; exit 1; }
   sudo -n iptables -nL DOCKER-USER &>/dev/null \
     || { err "no DOCKER-USER chain (Docker running?) or no passwordless sudo"; exit 1; }
-  local -a drop=(-p tcp ! -s "$allow" -m conntrack --ctorigdstport "$ports" --ctdir ORIGINAL -j DROP)
-  local -a subnets=(-s 172.16.0.0/12 -j RETURN)
-  local -a gw=(-p tcp -m conntrack --ctorigdstport "${gateway:-0}" --ctdir ORIGINAL -j RETURN)
-  local -a rule; local rule_line
-  # Existing KloudLLM rules removed first
+  if (( refresh )); then
+    # Rules re-applied in the current form, from the address they already allow
+    allow="$(sudo -n iptables -S DOCKER-USER | sed -nE 's/.*! -s ([0-9.]+)\/32 .*--ctorigdstport [0-9]+:[0-9]+ .*-j DROP.*/\1/p' | head -1)"
+    [[ -n "$allow" ]] || { info "no KloudLLM firewall rules here — left as is"; return 0; }
+  fi
+  if (( ! remove )); then
+    [[ "$allow" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
+      || { err "firewall --allow <orchestrator IPv4> (IPv6 is not handled)"; exit 2; }
+    [[ "$ports" =~ ^[0-9]+:[0-9]+$ ]] || { err "firewall --ports <first>:<last>"; exit 2; }
+    [[ -z "$gateway" || "$gateway" =~ ^[0-9]+$ ]] || { err "firewall --gateway-port <port>"; exit 2; }
+  fi
+  local -a tag=(-m comment --comment kloudllm) rule
+  local rule_line
   while read -r rule_line; do
     [[ -n "$rule_line" ]] || continue
     read -r -a rule <<<"${rule_line#-A DOCKER-USER }"
     sudo -n iptables -D DOCKER-USER "${rule[@]}"
-  done < <(sudo -n iptables -S DOCKER-USER | grep -- '--ctdir ORIGINAL\|-s 172.16.0.0/12 -j RETURN' || true)
-  sudo -n iptables -I DOCKER-USER "${drop[@]}"
-  if [[ -n "$gateway" ]]; then
-    sudo -n iptables -I DOCKER-USER "${subnets[@]}"
-    sudo -n iptables -I DOCKER-USER "${gw[@]}"
-  fi
-  ok "ports ${ports} reachable from ${allow} only${gateway:+ (gateway :${gateway} and Docker subnets open)}"
-  if command -v netfilter-persistent &>/dev/null; then
-    sudo -n netfilter-persistent save >/dev/null && ok "saved (netfilter-persistent)"
+  done < <(sudo -n iptables -S DOCKER-USER \
+    | grep -E -- '--comment kloudllm|^-A DOCKER-USER ! -s [0-9.]+/32 -p tcp -m conntrack --ctorigdstport [0-9]+:[0-9]+ --ctdir ORIGINAL -j DROP$|^-A DOCKER-USER -p tcp -m conntrack --ctorigdstport [0-9]+ --ctdir ORIGINAL -j RETURN$|^-A DOCKER-USER -s 172\.16\.0\.0/12 -j RETURN$' || true)
+  if (( remove )); then
+    ok "KloudLLM firewall rules removed"
   else
-    warn "not persistent across reboots: sudo apt install iptables-persistent (or rerun setup.sh nodes firewall)"
+    sudo -n iptables -I DOCKER-USER -p tcp ! -s "$allow" -m conntrack --ctorigdstport "$ports" \
+      --ctdir ORIGINAL "${tag[@]}" -j DROP
+    # This node's containers (Docker bridges) reach the model ports too
+    local br
+    for br in br-+ docker0; do
+      sudo -n iptables -I DOCKER-USER -i "$br" -p tcp -m conntrack --ctorigdstport "$ports" --ctdir ORIGINAL \
+        "${tag[@]}" -j RETURN
+    done
+    if [[ -n "$gateway" ]]; then
+      sudo -n iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport "$gateway" --ctdir ORIGINAL \
+        "${tag[@]}" -j RETURN
+    fi
+    ok "ports ${ports} reachable from ${allow} only${gateway:+ (gateway :${gateway} open)}"
+  fi
+  [[ -n "${KLOUDLLM_FIREWALL_BOOT:-}" ]] && return 0
+  # Earlier installs saved rules with netfilter-persistent: saved again, so they stay gone
+  if command -v netfilter-persistent &>/dev/null; then sudo -n netfilter-persistent save >/dev/null 2>&1 || true; fi
+  # Re-applied after Docker at every boot
+  local unit=/etc/systemd/system/kloudllm-firewall.service
+  if ! command -v systemctl &>/dev/null; then
+    warn "no systemd: rules are lost at reboot — rerun setup.sh nodes firewall"
+  elif (( remove )); then
+    sudo -n systemctl disable --quiet kloudllm-firewall.service 2>/dev/null || true
+    sudo -n rm -f "$unit"; sudo -n systemctl daemon-reload
+  else
+    printf '%s\n' "[Unit]" "Description=KloudLLM DOCKER-USER rules" \
+      "After=docker.service" "Requires=docker.service" "" "[Service]" "Type=oneshot" \
+      "Environment=KLOUDLLM_FIREWALL_BOOT=1" \
+      "ExecStart=\"${SCRIPT_DIR}/node.sh\" firewall --allow ${allow} --ports ${ports}${gateway:+ --gateway-port ${gateway}}" \
+      "" "[Install]" "WantedBy=multi-user.target" | sudo -n tee "$unit" >/dev/null
+    sudo -n systemctl daemon-reload && sudo -n systemctl enable --quiet kloudllm-firewall.service \
+      && ok "kept across reboots (kloudllm-firewall.service)"
   fi
 }
 
@@ -343,6 +457,7 @@ sub="$1"; shift
 case "$sub" in
   install)   cmd_install "$@" ;;
   download)  cmd_download "$@" ;;
+  prune)     cmd_prune "$@" ;;
   models)    cmd_models ;;
   up)        node_compose up -d --no-build "$@" ;;
   down)      node_compose down --remove-orphans ;;

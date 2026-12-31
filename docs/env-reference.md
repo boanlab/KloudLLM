@@ -1,15 +1,12 @@
 # Environment variables
 
-```bash
-./scripts/gen-env.sh           # create .env (mode 600) with generated secrets
-./scripts/gen-env.sh --fill    # fill only empty or change-me-* secrets
-./scripts/gen-env.sh --force   # recreate all; old file kept as .env.bak.<time>
-```
+`setup.sh` creates `.env` (mode 600) on first use and fills empty or
+`change-me-*` secrets on every run (`gen-env.sh`, `gen-env.sh --fill`).
 
 - Secret values are never printed.
-- The database keeps the password it was created with: after `--force` or a
-  refill of `LITELLM_DB_PASSWORD`, restore the old value or reset the
-  database.
+- The database keeps the password it was created with; to change it, see
+  [rotating secrets](operations.md#rotating-secrets). `gen-env.sh --force`
+  recreates every secret (old file kept as `.env.bak.<time>`).
 - What runs on the GPU nodes is `nodes.yaml`, not `.env`
   ([models and nodes](models.md#nodesyaml)).
 
@@ -18,19 +15,20 @@
 | Variable | Value | For |
 |---|---|---|
 | `OPENROUTER_API_KEY` | `sk-or-v1-...` | OpenRouter models and twins |
-| `HF_TOKEN` | token | Gated repositories (`nodes check`, node downloads) |
+| `HF_TOKEN` | token | Gated repositories; copied to every node |
 | `VLLM_ENDPOINTS` | `URL,id=URL` | vLLM servers outside `nodes.yaml` |
 | `IMAGE_ENDPOINTS` | `id=URL,...` | vllm-omni image servers outside `nodes.yaml` |
 | `OR_*` | [section 5](#5-litellm) | OpenRouter registration and routing |
 
-- `setup.sh` needs `OPENROUTER_API_KEY` or a GPU node (`nodes.yaml` or a
-  server in `.env`).
+- Without `OPENROUTER_API_KEY` or a GPU node, `setup.sh up` starts the stack
+  with no models and says so.
 - `VLLM_ENDPOINTS`: a bare URL is asked what it serves; `id=URL` is
   registered even while down.
 
 ## 2. Written from nodes.yaml
 
-Do not edit. `setup.sh nodes apply`, `up`, `all` and `config` rewrite them
+Do not edit. `deploy`, `undeploy`, `nodes apply`, `nodes remove`, `up`,
+`upgrade` and `config` rewrite them
 (`python3 -m kloudllm endpoints --write-env`).
 
 | Variable | Contents |
@@ -48,11 +46,16 @@ Do not edit. `setup.sh nodes apply`, `up`, `all` and `config` rewrite them
 | `PORTAL_PUBLIC_URL` | blank | Address in the portal's examples; blank: the browser's |
 | `PORTAL_KEY_CONTACT` | `KloudLLM 운영자` | Whom users ask for a key |
 | `PORTAL_TITLE` | `KloudLLM` | Portal site name |
+| `PORTAL_STATUS_TTL` | `5` | Seconds the portal caches model state |
+| `LITELLM_DB_USER` | `kloudllm-litellm` | Postgres user (unset: `litellm`) |
 | `LITELLM_NUM_WORKERS` | `4` | ~600 MB of RAM each |
 | `KLOUDLLM_IMAGE_NS` | `boanlab` | Images `<NS>/kloudllm-*:<TAG>` |
 | `KLOUDLLM_IMAGE_TAG` | `latest` | |
 
-`setup.sh` pulls the images; `setup.sh all --build` builds the working tree's;
+- `GATEWAY_PORT` changed on an orchestrator that is also a GPU node:
+  `setup.sh nodes firewall` again (with the same `--allow`, if one was given).
+
+`setup.sh` pulls the images; `setup.sh up --build` builds the working tree's;
 `./scripts/build-push-images.sh` publishes to another registry.
 
 ## 4. Generated secrets
@@ -63,16 +66,13 @@ Filled in by `gen-env.sh`; keep these formats if you set them yourself.
 |---|---|---|
 | `LITELLM_MASTER_KEY` | `sk-` + 64 hex | `manage.sh`, admin UI (user `admin`); operator only |
 | `LITELLM_DB_PASSWORD` | 32 hex | LiteLLM's postgres |
-| `LITELLM_DB_USER` | string | Postgres user; compose default `litellm` |
 | `NODE_API_KEY` | `node-` + 48 hex | Model servers' `/v1` (vLLM `--api-key`) |
 | `METRICS_KEY` | 64 hex | Gateway `/metrics/*` (`X-Metrics-Key`) |
 
 - Admin UI: `http://<host>:<GATEWAY_PORT>/litellm/ui/`.
 - `METRICS_KEY`: hex only, 32+ characters, or the gateway denies all of
   `/metrics`; compose will not start the gateway without it.
-- Rotating `NODE_API_KEY`: change it in `.env`,
-  `./scripts/setup.sh nodes apply` (writes each node's `.env`), then
-  `docker compose up -d litellm`.
+- Rotating any of them: [operations](operations.md#rotating-secrets).
 
 ## 5. LiteLLM
 
@@ -87,12 +87,12 @@ Read from the shell first, then `.env`. See [models](models.md#openrouter).
 
 | Variable | Default | Effect |
 |---|---|---|
-| `OR_PROVIDER_ALLOW` | list below | Providers registered; `*` all; empty = default |
-| `OR_MODEL_EXCLUDE` | empty | `provider/`, `provider/model` or glob to drop |
+| `OR_PROVIDER_ALLOW` | list below | Providers; `*` all, empty = default |
+| `OR_MODEL_EXCLUDE` | empty | Providers, models or globs to drop |
 | `OR_OPEN_WEIGHT_POLICY` | `off` | `strict`: [run policy](models.md#run-policy) |
-| `OR_OPEN_WEIGHT` | list below | Globs strict treats as open-weight |
-| `OR_OPEN_WEIGHT_QUANTIZATIONS` | `int4,int8,fp4,fp6,fp8,fp16,bf16,fp32` | Sent under strict |
-| `OR_PROVIDER_PIN` | empty | `pattern=Provider[\|Provider]`, comma separated |
+| `OR_OPEN_WEIGHT` | list below | Globs `strict` treats as open-weight |
+| `OR_OPEN_WEIGHT_QUANTIZATIONS` | list below | Sent under `strict` |
+| `OR_PROVIDER_PIN` | empty | Providers per model, example below |
 | `OR_ZDR_ONLY` | `0` | `1`: ZDR on every request |
 
 - `OR_PROVIDER_ALLOW` default: `qwen`, `deepseek`, `anthropic`, `google`,
@@ -107,18 +107,20 @@ Read from the shell first, then `.env`. See [models](models.md#openrouter).
   `qwen/qwen3-vl-*`, `qwen/qwen4-35b-a3b`, `qwen/qwen3-14b`,
   `mistralai/mistral-nemo`, `mistralai/ministral-*`,
   `mistralai/mistral-small-*`, `mistralai/voxtral-*`, `microsoft/phi-4`.
-- `OR_PROVIDER_PIN` example: `anthropic/*=Anthropic,moonshotai/kimi-k3=Wafer`;
-  an ineligible pin is ignored with a warning.
+- `OR_OPEN_WEIGHT_QUANTIZATIONS` default: `int4,int8,fp4,fp6,fp8,fp16,bf16,fp32`.
+- `OR_PROVIDER_PIN`: `pattern=Provider[|Provider]`, comma separated, e.g.
+  `anthropic/*=Anthropic,moonshotai/kimi-k3=Wafer`; an ineligible pin is
+  ignored with a warning.
 
 ### Concurrency gate
 
 | Variable | Default | Effect |
 |---|---|---|
-| `CONCURRENCY_GATE_CAPS` | each `max_inflight` (256) | JSON `{"local/<id>": n}`; `0` disables |
-| `CONCURRENCY_GATE_TTL` | `1.5` | Seconds between polls; `Retry-After` is twice it |
+| `CONCURRENCY_GATE_CAPS` | `max_inflight` | JSON `{"local/<id>": n}`; `0` off |
+| `CONCURRENCY_GATE_TTL` | `1.5` | Poll interval, s; `Retry-After` is 2× |
 | `CONCURRENCY_GATE_SCRAPE_TIMEOUT` | `1.0` | Timeout of one metrics request |
 | `CONCURRENCY_GATE_DEBUG` | empty | `1` logs decisions |
-| `CONCURRENCY_GATE_FORCE` | empty | Models answered 429 regardless (testing) |
+| `CONCURRENCY_GATE_FORCE` | empty | Models always answered 429 (tests) |
 
 ### Config generation (shell only)
 
@@ -126,29 +128,32 @@ Read from the shell first, then `.env`. See [models](models.md#openrouter).
 |---|---|---|
 | `KLOUDLLM_OR_VARIANT` | `:floor` | Chat route suffix: `:nitro`, or empty |
 | `KLOUDLLM_PRE_CALL_HEADROOM` | `4096` | Tokens held back from local contexts |
-| `KLOUDLLM_ENV_FILE` | repo `.env` | Test override |
-| `KLOUDLLM_LITELLM_CONFIG_FILE` | repo path | Test override |
-| `KLOUDLLM_LITELLM_CONFIG_EXAMPLE` | repo path | Test override |
 
 ## 6. GPU node `.env`
 
-Next to `compose.node.yml` on each node. `node.sh install` creates it from
-`.env.node.example`; `setup.sh nodes ...` seeds a missing one with the
-orchestrator's `HF_TOKEN`, `KLOUDLLM_IMAGE_*`, `GPU_EXPORTER_PORT` and the
-node's `models_root`.
+Next to `compose.node.yml` on each node. `setup.sh nodes add` seeds it with
+the orchestrator's `HF_TOKEN`, `KLOUDLLM_IMAGE_*`, `GPU_EXPORTER_PORT` and the
+node's `models_root`. Every later `setup.sh nodes` run keeps those keys equal
+to the orchestrator's: set or clear them there, not on the node. A changed
+`GPU_EXPORTER_PORT` restarts the node's gpu-exporter.
+`node.sh install` alone creates it from `.env.node.example`.
 
 | Variable | Default | Notes |
 |---|---|---|
-| `HF_TOKEN` | empty | Gated repositories for `node.sh download` |
+| `HF_TOKEN` | the orchestrator's | Gated repositories |
 | `VLLM_MODELS_ROOT` | `/var/lib/vllm/models` | Keep equal to `models_root` |
-| `VLLM_IMAGE` | `kloudllm-vllm:local` | Built by `install`; another value is kept as an override |
-| `VLLM_BASE_IMAGE` | `vllm/vllm-openai:v0.36.0` | Upstream image |
-| `VLLM_BASE_DIGEST` | empty | Its digest, recorded and pinned by `install` |
-| `VLLM_OMNI_IMAGE` | `vllm/vllm-omni:v0.30.0` | Image and speech models |
+| `VLLM_IMAGE` | `kloudllm-vllm:local` | Built by `install`; another value is kept |
+| `VLLM_BASE_IMAGE` | empty: `v0.36.0` | Upstream; `install --image` pins |
+| `VLLM_BASE_DIGEST` | empty | Its digest, recorded by `install` |
+| `VLLM_OMNI_IMAGE` | empty: `v0.30.0` | vllm-omni; `--omni-image` pins |
+| `VLLM_IMAGE_PINNED` | empty | `1`: set by `install --image` |
+| `VLLM_OMNI_PINNED` | empty | `1`: set by `--omni-image` |
 | `NODE_API_KEY` | empty | Written by the orchestrator's `apply` |
 | `GPU_EXPORTER_PORT` | `9835` | |
 
-`node.sh install --reinstall --image <tag>` moves to another upstream image.
+Pin through `setup.sh nodes install --image <tag>` (or `--omni-image`), not
+by hand: an image without its `*_PINNED` mark is dropped at the next install.
+`--unpin` follows the repo again ([upgrading](operations.md#upgrading)).
 
 ## 7. Shell-only variables
 
@@ -159,4 +164,4 @@ node's `models_root`.
 | `KLOUDLLM_VLLM_WAIT_INTERVAL` | 10 s | Probe interval |
 | `KLOUDLLM_NO_AUTOINSTALL` | | `1`: no apt install of PyYAML |
 | `KLOUDLLM_LEDGER_DIR` | `data/ledger` | Where `manage.sh` keeps issued keys |
-| `YES` | | `1`: skip confirmations of `clean` and `nodes apply` |
+| `YES` | | `1`: no confirmation (`clean`, `nodes apply/remove`) |

@@ -60,7 +60,8 @@ def _service(node: Node, row: Row, *, gpu_class: str, prefix: str, port_offset: 
         "logging": _LOGGING,
         "command": _command(row, gpu_class),
         "volumes": [f"{node.models_root}/{spec.dir}:/model:ro"],
-        "ports": [f"{inst.port + port_offset}:{CONTAINER_PORT}"],
+        # IPv4 only: the node firewall (DOCKER-USER) does not see docker-proxy's IPv6
+        "ports": [f"0.0.0.0:{inst.port + port_offset}:{CONTAINER_PORT}"],
         "environment": env,
         "deploy": {"resources": {"reservations": {"devices": [reservation]}}},
         "healthcheck": {

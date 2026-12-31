@@ -1,6 +1,6 @@
 # Which models run on which GPU node. `setup.sh nodes add` and `deploy` write
 # nodes.yaml (untracked) for you; this shows the format for hand edits, which
-# `nodes check` and `nodes apply` take up. Fields: docs/models.md#nodesyaml
+# `setup.sh nodes apply` takes up. Fields: docs/models.md#nodesyaml
 
 defaults:
   # Repository path on each node, relative to the SSH user's home
@@ -11,7 +11,8 @@ defaults:
 
 nodes:
   # One RTX PRO 6000: chat, retrieval and transcription
-  - host: ops@10.0.0.11
+  - id: '11'            # --node name; nodes add fixes it
+    host: ops@10.0.0.11
     # Address LiteLLM calls; the SSH host by default
     # address: 10.0.0.11
     # For `check --offline` only; probed otherwise
@@ -29,7 +30,8 @@ nodes:
       - id: whisper-large-v3
 
   # GB10: the quality model to itself
-  - host: ops@10.0.0.12
+  - id: '12'
+    host: ops@10.0.0.12
     gpu: gb10
     cards: 1
     card_memory: 119GiB
@@ -37,7 +39,8 @@ nodes:
       - qwen3.8-flash
 
   # Two cards: image models pinned per card, speech beside the smaller one
-  - host: ops@10.0.0.13
+  - id: '13'
+    host: ops@10.0.0.13
     gpu: pro6000
     cards: 2
     card_memory: 95.6GiB
@@ -52,5 +55,6 @@ nodes:
         cards: [1]
 
   # Listed for metrics only: nothing is checked, started or stopped here
-  # - host: ops@10.0.0.14
+  # - id: '14'
+  #   host: ops@10.0.0.14
   #   hold: true

@@ -261,7 +261,7 @@ def test_the_rendered_compose_file_runs_each_instance_on_its_cards(tmp_path):
     chat, image = doc["services"]["qwen3.8-27b"], doc["services"]["z-image-turbo"]
 
     assert chat["container_name"] == "kloudllm-qwen3.8-27b"
-    assert chat["ports"] == ["8001:8000"]
+    assert chat["ports"] == ["0.0.0.0:8001:8000"]
     assert chat["environment"]["VLLM_API_KEY"] == "${NODE_API_KEY:-}"
     assert chat["environment"]["NVIDIA_VISIBLE_DEVICES"] == "1"
     assert chat["environment"]["SOME_FLAG"] == "a$$b"
@@ -293,7 +293,7 @@ def test_the_live_check_renders_beside_the_running_instances(tmp_path):
     service = doc["services"]["bge-m3"]
     assert doc["name"] == "kloudllm-check"
     assert service["container_name"] == "kloudllm-check-bge-m3"
-    assert service["ports"] == [f"{CATALOG['bge-m3'].port + 10000}:8000"]
+    assert service["ports"] == [f"0.0.0.0:{CATALOG['bge-m3'].port + 10000}:8000"]
     assert "--runner" in service["command"]
 
 

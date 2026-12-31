@@ -1,40 +1,46 @@
 #!/usr/bin/env bash
 # Usage: setup.sh <role> [options]
 #
-# Prerequisite: .env from ./scripts/gen-env.sh. OPENROUTER_API_KEY, a GPU node,
-# or both.
+# .env is created on first use (secrets generated). Models come from GPU nodes,
+# OpenRouter (OPENROUTER_API_KEY in .env), or both.
 #
 # Typical use
 #   setup.sh up                          the stack
-#   setup.sh nodes add ops@10.0.0.11     a GPU node: checks, images, firewall
+#   setup.sh nodes add ops@10.0.0.11     a GPU node: packages, images, firewall
 #   setup.sh deploy qwen3.8-27b bge-m3   models placed where they fit, started
 #
 # Roles
-#   all [--build]           GPU nodes: install, download, apply; then the stack
-#   up [--build]            start the stack here (gateway, LiteLLM, metrics)
-#   deploy <id>... [--node <n>]
+#   up [--build]            start or refresh the stack here (gateway, LiteLLM, portal)
+#   deploy <id>... [--node <n>] [--dry-run]
 #                           place models on the node with the most room (context
-#                           shortened when only that fits), download, start, register
+#                           shortened when only that fits), download, start, register;
+#                           rerun to retry; --dry-run: where they fit, nothing changed
 #   undeploy <id>... [--node <n>]
 #                           stop models and unregister them
 #   models                  catalogue models and the nodes they run on
+#   upgrade [--build]       after git pull: every node resynced, images rebuilt,
+#                           weights completed, applied; then up
 #   nodes <command> [...]   the GPU nodes in nodes.yaml:
-#     add <user@host> [--address <ip>] [--no-firewall]
-#                           SSH and sudo checks, nodes.yaml entry, images,
-#                           gpu-exporter, firewall
-#     remove <n>            stop its models, drop it from nodes.yaml
-#     firewall [--node <n>] model ports reachable from this orchestrator only
-#     install [--node <n>] [node.sh install options]
-#                           vLLM and vllm-omni images, gpu-exporter, on each node
-#     download [--node <n>] [<id>... | --all]
-#                           weights; default: the models nodes.yaml puts there
-#     check | render | apply | endpoints | list | catalog [...]
-#                           python3 -m kloudllm <command> (see --help); apply
-#                           also regenerates the LiteLLM config and restarts it
-#     status | exporter up|down [--node <n>]
-#                           scripts/node.sh on each node
-#     logs --node <n> [name]
-#                           follow one node's logs
+#     add <user@host> [--address <ip>] [--remote-dir <dir>] [--allow <ip>] [--no-firewall]
+#                           SSH and sudo checks, packages, nodes.yaml entry,
+#                           images, gpu-exporter, firewall; rerun to repair;
+#                           --allow: this orchestrator's IP as the node sees it
+#     remove <n> [-y]       stop its models, exporter and firewall; drop it
+#     status | logs --node <n> [name]
+#                           containers, health, cards / one node's logs
+#     check [--node <n>] [--live]
+#                           do nodes.yaml's models fit (python3 -m kloudllm check)
+#     apply [--node <n>]    bring nodes to nodes.yaml after a hand edit
+#     install | download [--node <n>] [...]
+#                           images / weights alone (node.sh install, download);
+#                           install --image <tag> pins vLLM, --unpin follows the repo
+#     prune [--node <n>] [-y]
+#                           weights not in nodes.yaml, superseded vLLM images;
+#                           listed, -y deletes
+#     firewall [--node <n>] [--allow <ip>]
+#                           model ports reachable from this orchestrator only
+#     exporter up|down [--node <n>]
+#                           the hardware metrics container
 #   config                  regenerate services/litellm/config.yaml, restart LiteLLM if it changed
 #   urls                    the addresses to give clients
 #   stop | start            stop / resume containers, data preserved
@@ -49,7 +55,7 @@
 #   KLOUDLLM_VLLM_WAIT_TIMEOUT    vLLM readiness deadline before config generation, s (default 1200)
 #   KLOUDLLM_VLLM_WAIT_INTERVAL   vLLM probe interval, s (default 10)
 #   KLOUDLLM_NO_AUTOINSTALL=1     no apt install of PyYAML
-#   YES=1                         skip confirmations (clean, apply)
+#   YES=1                         skip confirmations (clean, apply, nodes remove)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -110,7 +116,7 @@ step_env_validate() {
   elif have_nodes || [[ -n "$(vllm_urls_csv)" ]]; then
     ok "GPU nodes present (local only, no OpenRouter)"
   else
-    err "neither OPENROUTER_API_KEY nor a GPU node (nodes.yaml, VLLM_ENDPOINTS) — one of them is required"; exit 1
+    warn "no models yet — setup.sh nodes add <user@host> and deploy, or OPENROUTER_API_KEY in .env"
   fi
 
   local required=(LITELLM_MASTER_KEY LITELLM_DB_PASSWORD METRICS_KEY NODE_API_KEY) missing=() key
@@ -173,6 +179,11 @@ restart_if_running() {
 
 step_apply_configs() {
   (( LITELLM_CONFIG_CHANGED )) && restart_if_running litellm
+  # metrics-shim reads the endpoint keys at creation: recreated when they changed
+  if [[ -n "$(docker compose ps -q metrics-shim 2>/dev/null)" ]]; then
+    local out; out="$(docker compose up -d --no-build --no-deps metrics-shim 2>&1)" || warn "metrics-shim: ${out}"
+    [[ "$out" == *Recreate* ]] && ok "metrics-shim recreated with the new endpoints"
+  fi
   return 0
 }
 
@@ -193,7 +204,7 @@ step_compose_up() {
   if ! docker compose up -d --no-build; then
     err "an image is missing and could not be pulled"
     echo "  → the workflow publishes an image when its service directory changes on main"
-    echo "  → to run a working tree ahead of that: ./scripts/setup.sh ${1:-all} --build"
+    echo "  → to run a working tree ahead of that: ./scripts/setup.sh ${1:-up} --build"
     return 1
   fi
   ok "containers started"
@@ -241,17 +252,18 @@ role_urls() {
 # Node rows, filtered by NODE_FILTER (id, host or SSH target)
 NODE_FILTER=""
 node_rows() {
-  have_nodes || { err "no ${NODES_FILE} — copy nodes.example.yaml"; return 1; }
+  have_nodes || { err "no GPU node yet — ./scripts/setup.sh nodes add <user@host>"; return 1; }
   local rows; rows="$(kloudllm_py list)" || return 1
   if [[ -n "$NODE_FILTER" ]]; then
-    rows="$(awk -F'\t' -v k="$NODE_FILTER" '$1==k || $2==k || $2 ~ ("@" k "$")' <<<"$rows")"
+    local by_id; by_id="$(awk -F'\t' -v k="$NODE_FILTER" '$1==k' <<<"$rows")"
+    rows="${by_id:-$(awk -F'\t' -v k="$NODE_FILTER" '$2==k || $2 ~ ("@" k "$")' <<<"$rows")}"
     [[ -n "$rows" ]] || { err "no node '${NODE_FILTER}' in ${NODES_FILE}"; return 1; }
   fi
   printf '%s\n' "$rows"
 }
 
 # node.sh on every non-held node
-run_on_nodes() {  # $1=per-node args mode (fixed|models)  rest=node.sh args
+run_on_nodes() {  # $1=per-node args mode (fixed|models|prune)  rest=node.sh args
   local mode="$1"; shift
   local rows id host dir root hold models exporter n=0 fail=0 args
   rows="$(node_rows)" || return 1
@@ -269,6 +281,8 @@ run_on_nodes() {  # $1=per-node args mode (fixed|models)  rest=node.sh args
       [[ "$models" == - ]] && { hdr "[${id}] ${host} — no models in nodes.yaml"; continue; }
       local IFS=,; read -r -a args <<<"$models"; unset IFS
       args=(download "${args[@]}")
+    elif [[ "$mode" == prune ]]; then
+      args=(prune --keep "${models/#-/}" "$@")
     fi
     n=$((n+1))
     hdr "[${id}] ${host}: node.sh ${args[*]}"
@@ -277,7 +291,7 @@ run_on_nodes() {  # $1=per-node args mode (fixed|models)  rest=node.sh args
       continue
     fi
     if ! rsync_push "$host" "$dir"; then warn "rsync failed: ${host}"; fail=$((fail+1)); continue; fi
-    rsync_push_env_if_absent "$host" "$dir" "$root" || warn "${host}: could not seed .env"
+    push_node_env "$host" "$dir" "$root" || warn "${host}: could not seed .env"
     local q="" a
     for a in "${args[@]}"; do q+=" $(printf '%q' "$a")"; done
     ssh_run "$host" "$dir" "VLLM_MODELS_ROOT=$(printf '%q' "$root") ./scripts/node.sh${q}" \
@@ -299,27 +313,36 @@ refresh_litellm() {
 
 ssh_quiet() {  # $1=host, rest=command
   local host="$1"; shift
-  ssh -n -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 "$host" "$@"
+  ssh -n "${SSH_OPTS[@]}" "$host" "$@"
 }
 
 # Node packages (apt): tools, uv, Docker, NVIDIA Container Toolkit; driver checked
-NODE_PREREQS='set -e
+NODE_PREREQS='set -eo pipefail
 say() { echo "  · $*"; }
+tools=""
+for c in jq curl rsync gpg; do command -v "$c" >/dev/null || tools="$tools $c"; done
+python3 -c "import yaml" 2>/dev/null || tools="$tools python3-yaml"
+need="$tools"
+command -v nvidia-ctk >/dev/null || need="$need nvidia-container-toolkit"
+if [ -n "$need" ] && ! command -v apt-get >/dev/null; then
+  echo "  ✗ missing:$need — no apt-get here; install them by hand, then rerun"; exit 1
+fi
 apt_install() {
-  command -v apt-get >/dev/null || { echo "  ✗ missing $*; no apt-get, install by hand"; exit 1; }
   sudo -n apt-get update -qq && sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null
 }
-missing=""
-for c in jq curl rsync gpg; do command -v "$c" >/dev/null || missing="$missing $c"; done
-python3 -c "import yaml" 2>/dev/null || missing="$missing python3-yaml"
-if [ -n "$missing" ]; then apt_install $missing; say "installed:$missing"; fi
-command -v nvidia-smi >/dev/null && nvidia-smi -L >/dev/null 2>&1   || { echo "  ✗ no working NVIDIA driver (nvidia-smi): install R580+, reboot, rerun"; exit 1; }
+if [ -n "$tools" ]; then apt_install $tools; say "installed:$tools"; fi
+command -v nvidia-smi >/dev/null && nvidia-smi -L >/dev/null 2>&1 \
+  || { echo "  ✗ no working NVIDIA driver (nvidia-smi): install R580+, reboot, rerun"; exit 1; }
 if ! command -v uv >/dev/null; then
-  curl -LsSf https://astral.sh/uv/install.sh | sudo -n env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh >/dev/null 2>&1
+  f="$(mktemp)"; trap "rm -f $f" EXIT
+  curl -LsSf https://astral.sh/uv/install.sh -o "$f"
+  sudo -n env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh "$f" >/dev/null 2>&1
   say "installed: uv"
 fi
 if ! command -v docker >/dev/null; then
-  curl -fsSL https://get.docker.com | sudo -n sh >/dev/null 2>&1
+  g="$(mktemp)"; trap "rm -f ${f:-} $g" EXIT
+  curl -fsSL https://get.docker.com -o "$g"
+  sudo -n sh "$g" >/dev/null 2>&1
   say "installed: docker"
 fi
 if ! id -nG | tr " " "\n" | grep -qx docker && ! docker info >/dev/null 2>&1; then
@@ -338,9 +361,11 @@ if ! command -v nvidia-ctk >/dev/null; then
 fi
 '
 
+# Remote: one block, parsed whole before it runs, so no step reads the rest as input
 node_prereqs() {  # $1=host
   if is_local_host "$1"; then bash -c "$NODE_PREREQS"
-  else ssh_quiet "$1" "bash -c $(printf '%q' "$NODE_PREREQS")"; fi
+  else ssh "${SSH_OPTS[@]}" "$1" bash -s <<<"{ ${NODE_PREREQS}
+} </dev/null"; fi
 }
 
 # Orchestrator address as the node sees it
@@ -349,22 +374,25 @@ orchestrator_ip() {
   else ssh_quiet "$1" 'echo "${SSH_CLIENT%% *}"' 2>/dev/null; fi
 }
 
-node_firewall() {  # $1=node id
-  local id="$1" host ip extra=()
+node_firewall() {  # $1=node id [$2=orchestrator IP as the node sees it]
+  local id="$1" host ip="${2:-}" extra=()
   host="$(NODE_FILTER="$id" node_rows | cut -f2)" || return 1
-  ip="$(orchestrator_ip "$host")"
+  [[ -n "$ip" ]] || ip="$(orchestrator_ip "$host")"
   [[ -n "$ip" ]] || { warn "${id}: orchestrator address unknown — firewall left as is"; return 1; }
   is_local_host "$host" && extra=(--gateway-port "$GATEWAY_PORT")
   NODE_FILTER="$id" run_on_nodes fixed firewall --allow "$ip" "${extra[@]}"
 }
 
 role_nodes_add() {
-  local host="${1:-}" address="" firewall=1
-  [[ -n "$host" && "$host" != -* ]] || { err "nodes add <user@host> [--address <ip>] [--no-firewall]"; return 2; }
+  local host="${1:-}" address="" firewall=1 allow="" rdir=""
+  [[ -n "$host" && "$host" != -* ]] \
+    || { err "nodes add <user@host> [--address <ip>] [--remote-dir <dir>] [--allow <ip>] [--no-firewall]"; return 2; }
   shift
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --address) address="${2:-}"; shift 2 ;;
+      --remote-dir) rdir="${2:-}"; shift 2 ;;
+      --allow) allow="${2:-}"; shift 2 ;;
       --no-firewall) firewall=0; shift ;;
       *) err "nodes add: unknown option $1"; return 2 ;;
     esac
@@ -385,30 +413,53 @@ role_nodes_add() {
   ok "passwordless sudo"
   node_prereqs "$host" || return 1
   ok "packages, Docker, NVIDIA runtime"
-  ensure_env
-  # Loopback is unusable from the gateway containers: LAN address instead
-  if [[ -z "$address" ]] && is_local_host "$host"; then
-    address="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  local here=(${rdir:+--remote-dir "$rdir"})
+  if is_local_host "$host"; then
+    # New docker group membership applies from the next login
+    docker info >/dev/null 2>&1 \
+      || { err "docker is not usable in this shell yet — log out and in (or: newgrp docker), then rerun"; return 1; }
+    # Loopback is unusable from the gateway containers: LAN address instead
+    [[ -n "$address" ]] || address="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    # The node's files live in this checkout
+    here=(--remote-dir "$PROJECT_DIR")
   fi
-  local id; id="$(kloudllm_py add-node "$host" ${address:+--address "$address"})" || return 1
+  ensure_env
+  local id; id="$(kloudllm_py add-node "$host" ${address:+--address "$address"} "${here[@]}")" || return 1
   ok "in ${NODES_FILE} as ${id}"
   NODE_FILTER="$id" run_on_nodes fixed install || return 1
-  if (( firewall )); then node_firewall "$id" || warn "firewall not set — setup.sh nodes firewall --node ${id}"; fi
+  if (( firewall )); then node_firewall "$id" "$allow" || warn "firewall not set — setup.sh nodes firewall --node ${id}"; fi
   kloudllm_py check --node "$id" || true
   echo "  Next: ./scripts/setup.sh deploy <model>...   (./scripts/setup.sh models lists them)"
 }
 
 role_nodes_remove() {
-  local key="${1:-}"
-  [[ -n "$key" ]] || { err "nodes remove <node>"; return 2; }
-  local row id hold models
+  local key="" a
+  for a in "$@"; do
+    case "$a" in -y|--yes) YES=1 ;; --node) ;; -*) err "nodes remove <node> [-y]"; return 2 ;; *) key="$a" ;; esac
+  done
+  [[ -n "$key" ]] || { err "nodes remove <node> [-y]"; return 2; }
+  local row id host hold models
   row="$(NODE_FILTER="$key" node_rows)" || return 1
-  IFS=$'\t' read -r id _ _ _ hold models _ <<<"$row"
-  if [[ "$hold" != 1 && "$models" != - ]]; then
-    local IFS=,; read -r -a list <<<"$models"; unset IFS
-    kloudllm_py undeploy "${list[@]}" --node "$id" >/dev/null || return 1
-    kloudllm_py apply --node "$id" -y || warn "${id}: its models could not be stopped"
-    NODE_FILTER="$id" run_on_nodes fixed exporter down || true
+  IFS=$'\t' read -r id host _ _ hold models _ <<<"$row"
+  if [[ "$hold" == 1 ]]; then
+    echo "  ${id} (${host}) is on hold: it only leaves ${NODES_FILE}; nothing on it changes."
+  else
+    echo "  ${id} (${host}): its models stop, its firewall rules go, it leaves ${NODES_FILE}."
+    echo "  Images, weights and the node's checkout stay (nodes prune --node ${id} -y first to delete them)."
+  fi
+  if [[ "${YES:-0}" != 1 ]]; then
+    local answer
+    read -r -p "  Type 'yes' to continue: " answer || answer=""
+    [[ "$answer" == yes ]] || { echo "  cancelled"; return 1; }
+  fi
+  if [[ "$hold" != 1 ]]; then
+    if [[ "$models" != - ]]; then
+      local IFS=,; read -r -a list <<<"$models"; unset IFS
+      kloudllm_py undeploy "${list[@]}" --node "$id" >/dev/null || return 1
+      kloudllm_py apply --node "$id" -y || warn "${id}: its models could not be stopped (unreachable?)"
+    fi
+    NODE_FILTER="$id" run_on_nodes fixed exporter down || warn "${id}: gpu-exporter left running"
+    NODE_FILTER="$id" run_on_nodes fixed firewall --remove || warn "${id}: firewall rules left in place"
   fi
   kloudllm_py remove-node "$id" >/dev/null || return 1
   ok "${id} removed from ${NODES_FILE}"
@@ -416,17 +467,22 @@ role_nodes_remove() {
 }
 
 role_deploy() {
-  local node="" models=()
+  local node="" dry=0 models=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --node) node="${2:-}"; shift 2 ;;
+      --dry-run) dry=1; shift ;;
       -*) err "deploy: unknown option $1"; return 2 ;;
       *) models+=("$1"); shift ;;
     esac
   done
-  (( ${#models[@]} )) || { err "deploy <model>... [--node <n>]   (setup.sh models lists them)"; return 2; }
+  (( ${#models[@]} )) || { err "deploy <model>... [--node <n>] [--dry-run]   (setup.sh models lists them)"; return 2; }
   have_nodes || { err "no GPU node yet — setup.sh nodes add <user@host>"; return 1; }
   ensure_env
+  if (( dry )); then
+    kloudllm_py deploy "${models[@]}" ${node:+--node "$node"} --dry-run >/dev/null
+    return
+  fi
   local before rc=0 out
   before="$(cat "$NODES_FILE")"
   out="$(kloudllm_py deploy "${models[@]}" ${node:+--node "$node"})" || rc=$?
@@ -443,7 +499,8 @@ role_deploy() {
     fi
   done
   for n in "${!per[@]}"; do
-    kloudllm_py apply --node "$n" -y || rc=$?
+    kloudllm_py apply --node "$n" -y \
+      || { rc=1; warn "${n}: not started — fix the cause above, then rerun the same deploy (or undeploy)"; }
   done
   refresh_litellm || rc=$?
   return "$rc"
@@ -476,7 +533,7 @@ role_nodes() {
   local rest=() a
   NODE_FILTER=""
   case "$cmd" in
-    install|download|status|logs|exporter|firewall)
+    install|download|status|logs|exporter|firewall|prune)
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --node) [[ -n "${2:-}" ]] || { err "--node needs a value"; return 2; }; NODE_FILTER="$2"; shift 2 ;;
@@ -488,9 +545,17 @@ role_nodes() {
     add)      role_nodes_add "$@" ;;
     remove)   role_nodes_remove "$@" ;;
     firewall)
-      local ids id
+      local ids id allow=""
+      set -- "${rest[@]}"
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --allow) [[ -n "${2:-}" ]] || { err "--allow needs an IPv4 address"; return 2; }; allow="$2"; shift 2 ;;
+          *) err "nodes firewall [--node <n>] [--allow <ip>]: unknown $1"; return 2 ;;
+        esac
+      done
       ids="$(node_rows | awk -F'\t' '$5 != 1 {print $1}')" || return 1
-      for id in $ids; do node_firewall "$id" || true; done ;;
+      for id in $ids; do node_firewall "$id" "$allow" || true; done ;;
+    prune) run_on_nodes prune "${rest[@]}" ;;
     install)  run_on_nodes fixed install "${rest[@]}" ;;
     download)
       if (( ${#rest[@]} )); then run_on_nodes fixed download "${rest[@]}"
@@ -529,19 +594,38 @@ role_up() {
   return "$rc"
 }
 
-role_all() {
+# After git pull: nodes resynced, images rebuilt, weights completed, applied; then the stack
+role_upgrade() {
   step_env_check
   step_env_validate
   if have_nodes; then
+    # A local node listed before it lived in this checkout moves into it
+    local id host dir
+    while IFS=$'\t' read -r id host dir _; do
+      if is_local_host "$host" && [[ "$dir" != "$PROJECT_DIR" ]]; then
+        if kloudllm_py add-node "$host" --remote-dir "$PROJECT_DIR" >/dev/null; then
+          ok "${id}: node files now in ${PROJECT_DIR} (${dir} can be removed)"
+        else
+          warn "${id}: could not move to ${PROJECT_DIR} — nodes add ${host}"
+        fi
+      fi
+    done < <(kloudllm_py list)
     role_nodes install || warn "installation failed on some nodes"
     role_nodes download || warn "download failed on some nodes"
     kloudllm_py apply -y || warn "apply failed — using the endpoints already in .env"
+    # Firewall rules in their current form, for the address each node already allows
+    local hold extra
+    while IFS=$'\t' read -r id host _ _ hold _; do
+      [[ "$hold" == 1 ]] && continue
+      extra=(); is_local_host "$host" && extra=(--gateway-port "$GATEWAY_PORT")
+      NODE_FILTER="$id" run_on_nodes fixed firewall --refresh "${extra[@]}" || warn "${id}: firewall not refreshed"
+    done < <(kloudllm_py list)
   else
     warn "no ${NODES_FILE} — no GPU nodes set up (OpenRouter and VLLM_ENDPOINTS only)"
   fi
   step_wait_vllm
   step_gen_configs
-  step_compose_up all
+  step_compose_up upgrade
   local rc=0
   step_wait_gateway || rc=$?
   role_urls
@@ -595,7 +679,7 @@ role_clean() {
 main() {
   local role="${1:-}"; shift || true
   case "$role" in
-    all|up)
+    upgrade|up)
       local opt
       for opt in "$@"; do
         case "$opt" in
@@ -603,7 +687,7 @@ main() {
           *) err "unknown option for ${role}: $opt"; exit 2 ;;
         esac
       done
-      if [[ "$role" == all ]]; then role_all; else role_up; fi ;;
+      if [[ "$role" == up ]]; then role_up; else role_upgrade; fi ;;
     nodes)     role_nodes "$@" ;;
     deploy)    role_deploy "$@" ;;
     undeploy)  role_undeploy "$@" ;;

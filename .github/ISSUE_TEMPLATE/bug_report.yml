@@ -8,7 +8,7 @@ body:
       label: What happened
       description: What you ran, what you expected, what you got.
       placeholder: |
-        ./scripts/setup.sh all
+        ./scripts/setup.sh deploy qwen3.8-27b
         → /v1/models lists no local/ models
     validations:
       required: true

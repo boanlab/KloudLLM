@@ -7,7 +7,7 @@ stay inside a private network.
 | Path | Upstream | Authentication |
 |---|---|---|
 | `/v1/*` | LiteLLM, OpenAI-compatible | LiteLLM key |
-| `/litellm/*` | LiteLLM admin API, UI (`/ui/`) and `/v1/*` | LiteLLM key; admin routes: master key |
+| `/litellm/*` | LiteLLM admin API, UI (`/ui/`) and `/v1/*` | LiteLLM key; admin: master or `--admin` key |
 | `/metrics/*` | metrics-shim: GPU-node Prometheus text | `X-Metrics-Key: <METRICS_KEY>` |
 | `/portal*` | the [portal](portal.md); `/` redirects there | none |
 | `/health` | the gateway itself | none |
@@ -30,20 +30,21 @@ stay inside a private network.
 
 ## Endpoints
 
-The `model` field picks the model.
+All `POST` except `/v1/models`; the `model` field picks the model. Claude
+Code uses `/v1/messages`, Codex `/v1/responses`.
 
 | Endpoint | Models | Example |
 |---|---|---|
-| `POST /v1/chat/completions` | chat; OpenRouter image and audio | `local/qwen3.8-27b` |
-| `POST /v1/messages` | chat, Anthropic format (Claude Code) | `local/qwen3.8-27b` |
-| `POST /v1/responses` | chat, OpenAI Responses (Codex) | `local/qwen3.8-27b` |
-| `POST /v1/embeddings` | embedding | `local/bge-m3` |
-| `POST /v1/rerank` | rerank | `local/bge-reranker-v2-m3` |
-| `POST /v1/audio/transcriptions` | transcription, multipart `file` | `local/whisper-large-v3` |
-| `POST /v1/audio/speech` | speech | `local/qwen3-tts` |
-| `POST /v1/images/generations` | image | `local/z-image-turbo` |
-| `POST /v1/images/edits` | image edit, multipart `image` + `prompt` | `local/qwen-image-edit-2511` |
-| `GET /v1/models` | names the key may use | |
+| `/v1/chat/completions` | chat; OpenRouter image and audio | `local/qwen3.8-27b` |
+| `/v1/messages` | chat, Anthropic API | `local/qwen3.8-27b` |
+| `/v1/responses` | chat, Responses API | `local/qwen3.8-27b` |
+| `/v1/embeddings` | embedding | `local/bge-m3` |
+| `/v1/rerank` | rerank | `local/bge-reranker-v2-m3` |
+| `/v1/audio/transcriptions` | transcription (multipart) | `local/whisper-large-v3` |
+| `/v1/audio/speech` | speech | `local/qwen3-tts` |
+| `/v1/images/generations` | image | `local/z-image-turbo` |
+| `/v1/images/edits` | image edit (multipart) | `local/qwen-image-edit-2511` |
+| `/v1/models` (GET) | names the key may use | |
 
 OpenRouter models on the non-chat endpoints:
 
@@ -86,6 +87,11 @@ curl -s $BASE/images/generations \
   -d '{"model":"local/z-image-turbo","prompt":"a red circle",
        "size":"1024x1024"}' \
   | jq -r '.data[0].b64_json'
+
+curl -s $BASE/images/edits \
+  -H "Authorization: Bearer $KEY" \
+  -F model=local/qwen-image-edit-2511 -F image=@in.png \
+  -F prompt='make it blue' | jq -r '.data[0].b64_json'
 ```
 
 ### Speech
@@ -120,18 +126,20 @@ curl -s $BASE/images/generations \
 
 | Field | On | Meaning |
 |---|---|---|
-| `mode` | non-chat | `embedding`, `rerank`, `audio_*`, `image_generation` |
+| `mode` | non-chat | Endpoint type, e.g. `embedding` |
 | `kloudllm_openrouter_twin` | local chat | Twin's name; absent: no twin |
 | `kloudllm_max_inflight` | local chat | Requests per server before 429 |
-| `kloudllm_draws_images` / `_edits_images` | local image | Generates / edits a picture |
-| `kloudllm_kv_cache`, `kloudllm_engine` | local chat | KV dtype and engine version, as reported |
+| `kloudllm_draws_images` | local image | Generates a picture |
+| `kloudllm_edits_images` | local image | Edits a picture |
+| `kloudllm_kv_cache` | local chat | KV cache dtype |
+| `kloudllm_engine` | local chat | Engine version |
 | `kloudllm_images_api` | OpenRouter image | Call on `/v1/images/generations` |
 | `kloudllm_speech_endpoint` | OpenRouter speech | Call on `/v1/audio/speech` |
 | `max_input_tokens` | chat | Context less 4096 tokens |
-| `supports_function_calling`, `_tool_choice`, `_vision` | chat | Capabilities |
-| `supports_reasoning`, `kloudllm_reasoning_*` | OpenRouter | Efforts, default, mandatory |
+| `supports_*` | chat | Tools, tool choice, vision, reasoning |
+| `kloudllm_reasoning_*` | OpenRouter | Efforts, default, mandatory |
 | `kloudllm_run_policy` and related | OpenRouter | [Run policy](models.md#run-policy) |
-| `input_cost_per_token`, `output_cost_per_token` | all | 0 for local and free |
+| `*_cost_per_token` | all | 0 for local and free |
 
 `litellm_params.api_base` is included, so any key reading `/model/info` sees
 node URLs; the gateway strips only the `X-Litellm-Model-Api-Base` header.
@@ -260,5 +268,6 @@ Targets come from `.env`; a request never picks the upstream:
 | GPU | those hosts plus `NODE_HOSTS` | gpu-exporter on `GPU_EXPORTER_PORT` (9835) |
 
 gpu-exporter reports GPU utilisation, memory, temperature, power, and node
-memory and CPU. `node.sh install` starts it (`node.sh exporter up|down`).
-After changing endpoints: `docker compose up -d metrics-shim`.
+memory and CPU. `nodes add` starts it (`setup.sh nodes exporter up|down`).
+metrics-shim follows endpoint changes by itself (`deploy`, `nodes apply`,
+`config`).

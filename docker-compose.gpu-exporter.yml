@@ -14,7 +14,7 @@ services:
       context: ./services/gpu-exporter
     restart: unless-stopped
     ports:
-      - "${GPU_EXPORTER_PORT:-9835}:9835"
+      - "0.0.0.0:${GPU_EXPORTER_PORT:-9835}:9835"   # IPv4: the node firewall covers it
     volumes:
       # Node name for kloudllm_node_info
       - /etc/hostname:/host/etc/hostname:ro

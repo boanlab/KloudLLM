@@ -10,10 +10,11 @@ per application. Keep it inside a private network ([SECURITY.md](SECURITY.md)).
 
 | Machine | Needs |
 |---|---|
-| Orchestrator | Linux, Docker with Compose v2, `git` |
-| GPU node (optional) | Debian/Ubuntu, NVIDIA driver R580+, a sudo user |
+| Orchestrator | Linux, Docker (Compose v2), Python 3.11+, git |
+| GPU node (optional) | Debian/Ubuntu, NVIDIA driver R580+, passwordless sudo |
 
-Without a GPU node, set `OPENROUTER_API_KEY` in `.env` and skip steps 3–4.
+The orchestrator also uses `jq curl rsync ssh`. Without a GPU node, set
+`OPENROUTER_API_KEY` in `.env` and skip steps 3–4.
 Details: [docs/prerequisites.md](docs/prerequisites.md).
 
 ## Deploy from scratch
@@ -40,23 +41,27 @@ ssh-copy-id ops@10.0.0.11
 ./scripts/setup.sh nodes add ops@10.0.0.11
 ```
 
-Installs Docker and the NVIDIA runtime on the node, pulls the images and sets
-the firewall.
+Installs Docker and the NVIDIA runtime on the node, pulls the images, sets
+the firewall and prints the node's id (here `11`).
 
 **4. Deploy models**
 
 ```bash
-./scripts/setup.sh deploy qwen3.8-27b bge-m3
+./scripts/setup.sh models                                  # deployable models
+./scripts/setup.sh deploy qwen3.8-27b --node 11 --dry-run  # does it fit?
+./scripts/setup.sh deploy qwen3.8-27b bge-m3               # deploy
 ```
 
-Places each model where it fits, starts it and registers it.
-`./scripts/setup.sh models` lists the models and where they run.
+- `--dry-run` shows the node, card and memory, or why it does not fit, and
+  changes nothing. Without `--node`, the node with the most room is chosen.
+- `deploy` downloads the weights from Hugging Face to the node, starts the
+  servers and registers them. Gated models need `HF_TOKEN` in `.env`.
 
 **5. Create a key for an application**
 
 ```bash
 ./scripts/manage.sh app create --name myapp   # prints KEY
-./scripts/setup.sh urls                       # base URL for clients
+./scripts/setup.sh urls                       # API and portal addresses
 ```
 
 **6. Call it**
@@ -67,10 +72,15 @@ curl -s http://<host>:8080/v1/chat/completions \
   -d '{"model":"local/qwen3.8-27b","messages":[{"role":"user","content":"hi"}]}'
 ```
 
+The portal, `http://<host>:8080/portal`, lists the models, their state and
+setup guides for coding agents; it needs no key.
+
 ## Next
 
+- Upgrade: `git pull && ./scripts/setup.sh upgrade`
 - Stop a model or drop a node: `setup.sh undeploy <model>`,
   `setup.sh nodes remove <node>`
+- Backup, key rotation, model changes: [operations](docs/operations.md)
 - All commands: `./scripts/setup.sh --help`, `./scripts/manage.sh --help`
 - Models, API, troubleshooting: [docs/](docs/README.md)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)

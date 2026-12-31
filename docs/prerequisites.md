@@ -12,17 +12,23 @@ a GPU node itself.
 | Requirement | Orchestrator | GPU node |
 |---|---|---|
 | OS | Linux amd64 or arm64 | Linux amd64 or arm64 |
-| Docker | Compose v2 | Installed by `nodes add`, with the NVIDIA Container Toolkit |
-| Utilities | `jq curl rsync ssh` | Installed by `nodes add` (`jq curl rsync`, `uv`) |
-| Python | 3.11+ with PyYAML (`setup.sh` apt-installs it) | 3 (PyYAML installed by `nodes add`) |
-| Disk | 50 GB | Its weights + ~35 GB of images |
-| RAM | 16 GB + ~600 MB per LiteLLM worker | 16 GB+; 64 GB for `qwen3.8-flash` on a discrete card |
-| Open ports | `GATEWAY_PORT` (8080), private network | Instance ports, gpu-exporter (9835), orchestrator only |
+| Docker | Compose v2 | By `nodes add` |
+| Utilities | `jq curl rsync ssh` | By `nodes add` |
+| Python | 3.11+, PyYAML | 3, PyYAML (by `nodes add`) |
+| Disk | 50 GB | Weights + ~35 GB of images |
+| RAM | 16 GB + 600 MB per worker | 16 GB+ (see below) |
+| Open ports | Gateway (8080) | Model ports, 9835 |
 
+- `nodes add` installs Docker with the NVIDIA Container Toolkit, `jq`,
+  `curl`, `rsync`, `uv` and PyYAML; `setup.sh` apt-installs PyYAML on the
+  orchestrator.
+- Worker: one LiteLLM worker. `qwen3.8-flash` on a discrete card needs 64 GB
+  of node RAM.
+- Gateway port: private network only. Node ports: the orchestrator only
+  ([firewall](#firewall)).
 - macOS and Windows are unsupported.
 - No Docker on the orchestrator yet:
   `curl -fsSL https://get.docker.com | sh && sudo usermod -aG docker $USER`.
-- Container logs rotate per service (json-file, 50 MB × 5).
 - Model servers require `NODE_API_KEY` on `/v1` only; `/health`, `/metrics`,
   `/tokenize`, `/rerank`, `/score`, `/pooling`, `/classify` are open, so
   [firewall](#firewall) the node ports.
@@ -56,16 +62,23 @@ ssh-copy-id <user>@<gpu-node>                 # once, with the node's password
 2. Installs what is missing over apt: `jq curl rsync python3-yaml`, `uv`,
    Docker (get.docker.com), the NVIDIA Container Toolkit; stops if
    `nvidia-smi` does not work.
-3. Lists the node in `nodes.yaml`. A `localhost` node gets its LAN IP as
-   `address:`; for an `~/.ssh/config` alias pass `--address <ip>`.
+3. Lists the node in `nodes.yaml` and prints its id. For an `~/.ssh/config`
+   alias pass `--address <ip>`.
 4. Pushes the repository to `~/KloudLLM` (mirrored: extra files there are
    deleted) and runs `node.sh install`: GPU and CUDA check, vLLM and
    vllm-omni images, gpu-exporter; on a GB10 also `tune-host.sh`.
 5. Sets the [firewall](#firewall); `--no-firewall` skips it.
 6. Shows the node's cards and free memory.
 
-Then `./scripts/setup.sh deploy <model>...`. Weights download on demand;
+`--remote-dir <dir>` puts the checkout elsewhere than `~/KloudLLM`. Rerunning
+`nodes add` repairs a node and updates `--address` and `--remote-dir`. Then
+`./scripts/setup.sh deploy <model>...`. Weights download on demand;
 `download` resumes an interrupted transfer (`.kloudllm-downloading` marks it).
+
+The orchestrator can be a GPU node too: `ssh-copy-id <user>@localhost`, then
+`nodes add <user>@localhost`. It
+keeps the node's files in this checkout and gets its LAN IP as `address`; a
+user just added to the `docker` group logs in again first.
 
 On a node directly: `./scripts/node.sh install|download|models|status`
 (`--help`).
@@ -73,11 +86,19 @@ On a node directly: `./scripts/node.sh install|download|models|status`
 ### Firewall
 
 Docker-published ports bypass `ufw`. `nodes add` (or
-`./scripts/setup.sh nodes firewall`) inserts `DOCKER-USER` rules on the node:
-ports 8000–9999 (model servers, gpu-exporter) only from the orchestrator. On
-an orchestrator that is also a GPU node the gateway port and Docker subnets
-stay open. Rules persist with `iptables-persistent`; without it, rerun
-`nodes firewall` after a reboot.
+`./scripts/setup.sh nodes firewall`) inserts `DOCKER-USER` rules on the node,
+tagged `kloudllm`:
+
+- Ports 8000–19999 (model servers, live checks, gpu-exporter) answer only
+  the orchestrator and the node's own containers.
+- On an orchestrator that is also a GPU node, the gateway port stays open.
+- `kloudllm-firewall.service` applies them again after every boot.
+- `nodes remove` deletes them; on the node, `node.sh firewall --remove`.
+- IPv4 only; model ports are published on IPv4 only. A `port:` override
+  outside 8000–19999 is not covered.
+- The orchestrator is the address it connects from over SSH; when the
+  gateway reaches the node over another network, pass `--allow <ip>` to
+  `nodes add` or `nodes firewall`.
 
 ## OpenRouter
 

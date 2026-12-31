@@ -37,30 +37,21 @@ GPU node (nodes.yaml): kloudllm-<model> per instance + gpu-exporter
 
 ```bash
 ./scripts/setup.sh up                      # (re)start the stack
+./scripts/setup.sh upgrade                 # after git pull: nodes and stack
+./scripts/setup.sh deploy|undeploy <model>...
+./scripts/setup.sh models                  # where each model runs
+./scripts/setup.sh nodes add|remove|status|check|apply|prune
 ./scripts/setup.sh config                  # regenerate the LiteLLM config
 ./scripts/setup.sh stop|start              # stop / resume, data kept
 ./scripts/setup.sh clean                   # destructive: containers, data
-./scripts/setup.sh deploy|undeploy <model>...
-./scripts/setup.sh models                  # where each model runs
-./scripts/setup.sh nodes add|remove|status|check|apply
 ./scripts/manage.sh app create|rotate --name <app>
 ./scripts/manage.sh user usage             # spend vs budgets
 ```
 
 `manage.sh` uses the master key through the gateway (`LITELLM_URL` to
-override). Hand edits to `nodes.yaml` take effect with `nodes check` and
-`nodes apply` ([models](models.md#nodesyaml)).
-
-## Layout
-
-```
-docker-compose.yml               gateway, LiteLLM + DB, metrics-shim, portal
-docker-compose.gpu-exporter.yml  hardware metrics on a GPU node
-kloudllm/                        catalogue, placement, render, apply
-scripts/                         setup, node, keys, config generation
-services/                        one directory per service, incl. vllm
-portal/                          users' portal (FastAPI, read-only)
-```
+override). After a hand edit of `nodes.yaml`: `nodes apply`
+([models](models.md#nodesyaml)). Source layout:
+[CONTRIBUTING](../CONTRIBUTING.md#repository-layout).
 
 ## Documents
 
@@ -72,6 +63,7 @@ portal/                          users' portal (FastAPI, read-only)
 | [GPU memory](gpu-memory.md) | Dry-run, live check, what fits per card |
 | [API](api.md) | Endpoints, model names, keys, errors, metrics |
 | [Portal](portal.md) | Users' pages and coding-agent guides |
+| [Operations](operations.md) | Upgrade, backup, key rotation, model changes |
 | [Troubleshooting](troubleshooting.md) | Symptoms, fixes, logs |
 
 ## Where to change what
@@ -85,4 +77,5 @@ portal/                          users' portal (FastAPI, read-only)
 | vLLM memory or context | `gpu_util`, `max_len`; [GPU memory](gpu-memory.md) |
 | Give an application access | `./scripts/manage.sh app create` ([API](api.md#keys)) |
 | Tune the saturation gate | [`CONCURRENCY_GATE_*`](env-reference.md#5-litellm) |
+| Upgrade, back up, rotate a key | [operations](operations.md) |
 | Something will not start | [troubleshooting](troubleshooting.md) |

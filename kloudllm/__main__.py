@@ -6,16 +6,18 @@
     python3 -m kloudllm render --node N [--offline]     the node's compose file, printed
     python3 -m kloudllm apply [--node N] [-y] [--force] check, then bring nodes to nodes.yaml
     python3 -m kloudllm endpoints [--write-env]         where each model answers (.env keys)
-    python3 -m kloudllm add-node HOST [--address A]     list a node in nodes.yaml
+    python3 -m kloudllm add-node HOST [--address A] [--remote-dir D]
+                                                         list a node in nodes.yaml
     python3 -m kloudllm remove-node NODE                 drop a node from nodes.yaml
-    python3 -m kloudllm deploy MODEL... [--node N]       place models where they fit (nodes.yaml)
+    python3 -m kloudllm deploy MODEL... [--node N] [--dry-run]
+                                                         place models where they fit (nodes.yaml)
     python3 -m kloudllm undeploy MODEL... [--node N]     take models out of nodes.yaml
     python3 -m kloudllm models                           catalogue models and their nodes
     python3 -m kloudllm list                             nodes.yaml as TSV, for the shell scripts
     python3 -m kloudllm catalog                          models.yaml as TSV, for the shell scripts
 
-nodes.yaml is read from KLOUDLLM_NODES_FILE, else ./nodes.yaml (see
-nodes.example.yaml); NODE_API_KEY and HF_TOKEN from the environment, else .env.
+nodes.yaml is read from KLOUDLLM_NODES_FILE, else ./nodes.yaml (written by
+add-node and deploy); NODE_API_KEY and HF_TOKEN from the environment, else .env.
 """
 
 from __future__ import annotations
@@ -60,7 +62,7 @@ def _load(required: bool = True) -> nodes.Cluster:
     path = _nodes_file()
     if not path.is_file():
         if required:
-            print(f"{path} not found — copy nodes.example.yaml and list your GPU nodes", file=sys.stderr)
+            print(f"{path} not found — add a GPU node: ./scripts/setup.sh nodes add <user@host>", file=sys.stderr)
             raise SystemExit(2)
         return nodes.Cluster(nodes=())
     try:
@@ -301,7 +303,7 @@ def _err(line: str) -> None:
 
 def cmd_add_node(args) -> int:
     def run(data, cat) -> int:
-        if not plan.add_node(data, cat, args.host, args.address):
+        if not plan.add_node(data, cat, args.host, args.address, args.remote_dir):
             _err(f"  · {args.host} is already in nodes.yaml")
         print(nodes.parse(data, cat).node(args.host).id)
         return 0
@@ -321,13 +323,20 @@ def cmd_deploy(args) -> int:
         placements, failures = plan.place(data, cat, args.models, key=args.node, log=_err)
         for p in placements:
             detail = [f"card {','.join(map(str, p.cards))}"] if p.cards else []
+            if p.charge:
+                detail.append(f"{p.charge / GB:.1f} GiB, {p.free / GB:.1f} GiB left")
             if p.max_len:
                 detail.append(f"max_len {p.max_len} (full context does not fit)")
-            _err(f"  ✓ {p.model} → {p.node}" + (f" ({'; '.join(detail)})" if detail else ""))
+            if p.existing:
+                if not args.dry_run:
+                    _err(f"  · {p.model} on {p.node}: applied again")
+            else:
+                _err(f"  ✓ {p.model} → {p.node}" + (f" ({'; '.join(detail)})" if detail else ""))
             print(f"{p.node}\t{p.model}")
         for f in failures:
             _err(f"  ✗ {f}")
         if args.dry_run:
+            _err("· dry run: nothing written")
             data.clear()
             data.update(plan.read(_nodes_file()))
         return 1 if failures else 0
@@ -421,6 +430,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p = sub.add_parser("add-node", help="list a node in nodes.yaml")
     p.add_argument("host", help="SSH target, user@host")
     p.add_argument("--address", help="address LiteLLM calls (default: the SSH host)")
+    p.add_argument("--remote-dir", help="checkout on the node (default: defaults.remote_dir)")
     p.set_defaults(func=cmd_add_node)
 
     p = sub.add_parser("remove-node", help="drop a node from nodes.yaml")
