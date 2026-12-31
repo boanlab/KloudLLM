@@ -6,7 +6,7 @@
 |---|---|
 | `docker-compose.yml` | Gateway, LiteLLM, database, metrics-shim, portal |
 | `docker-compose.gpu-exporter.yml` | Hardware metrics on a GPU node |
-| `kloudllm/` | Catalogue, `nodes.yaml`, dry-run, rendering, apply |
+| `kloudllm/` | Catalogue, `nodes.yaml`, placement, fit, apply |
 | `nodes.example.yaml` | Template for the untracked `nodes.yaml` |
 | `docs/` | Operator documentation |
 | `scripts/` | Setup, node preparation, config generation, keys |
@@ -29,7 +29,8 @@ export KLOUDLLM_NODES_FILE=nodes.example.yaml
 python3 -m kloudllm check --offline
 ```
 
-`setup.sh` stops early without an OpenRouter key or a GPU node.
+Without an OpenRouter key or a GPU node, `setup.sh up` starts the stack
+with no models.
 
 ## Running the checks
 
@@ -51,6 +52,9 @@ for id in $(python3 -m kloudllm list | cut -f1); do
   docker compose -f "/tmp/node-$id.yml" config --quiet
 done
 ```
+
+Tests point the scripts elsewhere with `KLOUDLLM_ENV_FILE`,
+`KLOUDLLM_LITELLM_CONFIG_FILE` and `KLOUDLLM_LITELLM_CONFIG_EXAMPLE`.
 
 CI also checks that the pinned LiteLLM image redacts spend logs
 (`services/litellm/tests/verify_spend_log_redaction.py`), that image names

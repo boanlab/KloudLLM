@@ -8,7 +8,9 @@ Whether a node's models fit, and how much each model takes.
 ./scripts/setup.sh nodes check --live [--node <id>] [--on <id>]  # real run
 ```
 
-`nodes check` is `python3 -m kloudllm check`; only `--live` touches the nodes.
+`nodes check` is `python3 -m kloudllm check`; only `--live` starts
+containers. `deploy --dry-run` runs the same calculation for a model not yet
+in `nodes.yaml`.
 
 ## The calculated dry-run
 
@@ -16,14 +18,14 @@ Whether a node's models fit, and how much each model takes.
 
 | Mode | Reads | Budget per card |
 |---|---|---|
-| default | The node over SSH | Card − reserve − memory used outside `kloudllm-*` |
-| `--offline` | `gpu`, `cards`, `card_memory` from `nodes.yaml` | Card memory − reserve |
+| default | The node over SSH | Card − reserve − other processes |
+| `--offline` | `nodes.yaml` hardware fields | Card − reserve |
 
 The default reads `nvidia-smi`, `/proc/meminfo`, checkpoints under
 `models_root` and running containers.
 
 Reserve: 8% of the card, clamped to 1–8 GiB. GB10 (unified memory): system
-RAM less 12 GiB (`kloudllm/inventory.py::_UNIFIED_RESERVE_BYTES`).
+RAM less 12 GiB.
 
 ### Need per instance
 
@@ -98,18 +100,19 @@ Exit 0 when every node fits, else 1.
 
 ## The lineup
 
-| Model | Quant | Weights | Notes |
+| Model | Quant | Weights (GiB) | Notes |
 |---|---|---:|---|
-| `qwen3.8-27b` | NVFP4 | **21.3 GiB** (measured) | Dense, vision, 262144 ctx, MTP 5 |
-| `qwen3.8-flash` | NVFP4 + FP8 table | **78.3 GiB** resident (measured) | MoE, 131072 ctx, MTP 2; 124 GB on disk |
-| `bge-m3` | BF16 | **~2 GiB** | Pooling |
-| `bge-reranker-v2-m3` | BF16 | **2.1 GiB** (measured) | Pooling |
-| `whisper-large-v3` | FP16 | **3.1 GiB** (measured) | 448-token decoder |
-| `z-image-turbo` | BF16 | 24 GiB declared | vllm-omni, +2 GiB activation; ~31 GB on disk |
-| `qwen-image-2512` | BF16 | 53 GiB declared | vllm-omni, +2 GiB activation; ~54 GB on disk |
-| `qwen-image-edit-2511` | BF16 | 56 GiB declared | vllm-omni, +2 GiB activation; ~58 GB on disk |
-| `qwen3-tts` | BF16 | 4.5 GiB declared | vllm-omni, +5 GiB activation |
+| `qwen3.8-27b` | NVFP4 | **21.3** measured | Dense, vision, 256K ctx, MTP 5 |
+| `qwen3.8-flash` | NVFP4, FP8 PLE | **78.3** measured | MoE, 128K ctx, MTP 2; 124 GB disk |
+| `bge-m3` | BF16 | **~2** | Pooling |
+| `bge-reranker-v2-m3` | BF16 | **2.1** measured | Pooling |
+| `whisper-large-v3` | FP16 | **3.1** measured | 448-token decoder |
+| `z-image-turbo` | BF16 | 24 declared | vllm-omni, +2 GiB; 31 GB disk |
+| `qwen-image-2512` | BF16 | 53 declared | vllm-omni, +2 GiB; 54 GB disk |
+| `qwen-image-edit-2511` | BF16 | 56 declared | vllm-omni, +2 GiB; 58 GB disk |
+| `qwen3-tts` | BF16 | 4.5 declared | vllm-omni, +5 GiB |
 
+- vllm-omni `+N GiB`: activation charged on top of the weights.
 - `qwen3.8-flash` takes a GB10 (util 0.81) or RTX PRO 6000 (0.92) alone; its
   48 GiB PLE table is outside the GPU budget.
 - `qwen3-tts` sets `gpu_memory_utilization` 0.06 / 0.04 for its two stages

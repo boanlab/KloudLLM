@@ -11,7 +11,9 @@ import yaml
 
 from kloudllm import fit, nodes
 from kloudllm.catalog import ModelSpec
+from kloudllm.inventory import node_id_from_host
 from kloudllm.nodes import DEFAULT_MODELS_ROOT, DEFAULT_REMOTE_DIR, Node
+from kloudllm.types import GB
 
 HEADER = """\
 # GPU nodes and the models each runs. Written by setup.sh (nodes add/remove,
@@ -33,6 +35,12 @@ class Placement:
     cards: tuple[int, ...] = ()
     #: Shortened context; 0 = the catalogue's
     max_len: int = 0
+    #: Bytes charged per card
+    charge: int = 0
+    #: Bytes left on the card afterwards
+    free: int = 0
+    #: Already in nodes.yaml; nothing changed
+    existing: bool = False
 
 
 def read(path: Path) -> dict:
@@ -61,15 +69,38 @@ def _index(data: dict, cluster: nodes.Cluster, key: str) -> int:
     return next(i for i, n in enumerate(cluster.nodes) if n.id == node.id)
 
 
+def _pin_ids(data: dict, cluster: nodes.Cluster) -> None:
+    """Derived ids written out, so a later change of hosts cannot shift them."""
+    for j, n in enumerate(cluster.nodes):
+        if "id" not in data["nodes"][j]:
+            data["nodes"][j] = {"id": n.id, **data["nodes"][j]}
+
+
 def add_node(data: dict, catalog: dict[str, ModelSpec], host: str,
-             address: Optional[str] = None) -> bool:
-    """Node appended; False when the host is already listed."""
+             address: Optional[str] = None, remote_dir: Optional[str] = None) -> bool:
+    """Node appended with a fixed id; False when the host is already listed
+    (its address and remote_dir then updated when given)."""
     cluster = nodes.parse(data, catalog)
-    if any(n.host == host for n in cluster.nodes):
-        return False
-    entry: dict[str, Any] = {"host": host}
+    for i, n in enumerate(cluster.nodes):
+        if n.host == host:
+            raw = data["nodes"][i]
+            for k, v in (("address", address), ("remote_dir", remote_dir)):
+                if v:
+                    raw[k] = v
+            nodes.parse(data, catalog)
+            return False
+    _pin_ids(data, cluster)
+    taken = {n.id for n in cluster.nodes}
+    nid = node_id_from_host(host)
+    if nid in taken:
+        nid = host.split("@")[-1]
+    if nid in taken:
+        raise ValueError(f"node id {nid!r} is taken; set the other node's `id:` in nodes.yaml")
+    entry: dict[str, Any] = {"id": nid, "host": host}
     if address:
         entry["address"] = address
+    if remote_dir:
+        entry["remote_dir"] = remote_dir
     entry["models"] = []
     trial = copy.deepcopy(data)
     trial["nodes"].append(entry)
@@ -83,6 +114,7 @@ def remove_node(data: dict, catalog: dict[str, ModelSpec], key: str) -> str:
     cluster = nodes.parse(data, catalog)
     i = _index(data, cluster, key)
     node_id = cluster.nodes[i].id
+    _pin_ids(data, cluster)
     del data["nodes"][i]
     return node_id
 
@@ -145,11 +177,11 @@ def place(data: dict, catalog: dict[str, ModelSpec], models: list[str], *,
     bound: dict[tuple[int, str], ModelSpec] = {}
     failed: dict[tuple[int, str], str] = {}
 
-    def evaluate(i: int, trial: dict) -> Optional[fit.NodeFit]:
+    def evaluate(i: int, trial: dict) -> fit.NodeFit | str:
         try:
             node = nodes.parse(trial, catalog).nodes[i]
-        except ValueError:
-            return None
+        except ValueError as e:
+            return str(e).removeprefix("nodes.yaml: ")
         specs, errors = {}, {}
         for inst in node.instances:
             k = (i, inst.model.id)
@@ -172,11 +204,19 @@ def place(data: dict, catalog: dict[str, ModelSpec], models: list[str], *,
             continue
         spec = catalog[model]
         where = [cluster.nodes[i].id for i in candidates if model in _ids(data["nodes"][i].get("models"))]
+        held = [n.id for j, n in enumerate(cluster.nodes)
+                if n.hold and j not in candidates and model in _ids(data["nodes"][j].get("models"))]
         if where:
             log(f"  · {model}: already on {', '.join(where)}"
                 + ("" if key else " (--node <node> puts another copy elsewhere)"))
+            placements += [Placement(model, w, existing=True) for w in where]
+            continue
+        if held and not key:
+            failures.append(f"{model}: listed on hold node {', '.join(held)}, which KloudLLM does not "
+                            "manage; --node <node> places a copy elsewhere")
             continue
         best: Optional[tuple[int, int, dict, Placement]] = None
+        why: dict[str, str] = {}
         for max_len in _contexts(spec):
             for i, cap in capacity.items():
                 card_sets: list[tuple[int, ...]] = [()]
@@ -193,17 +233,28 @@ def place(data: dict, catalog: dict[str, ModelSpec], models: list[str], *,
                     trial["nodes"][i]["models"] = list(trial["nodes"][i]["models"] or []) + [
                         entry if len(entry) > 1 else model]
                     f = evaluate(i, trial)
-                    if f is None or not f.ok or f.rows[-1].charge < f.rows[-1].need:
+                    if isinstance(f, str):
+                        why[cluster.nodes[i].id] = f
+                        continue
+                    row = f.rows[-1]
+                    if not f.ok or row.charge < row.need:
+                        problems = row.problems or f.problems or [
+                            p for r in f.rows for p in r.problems]
+                        why[cluster.nodes[i].id] = (problems[0] if problems else
+                                       f"needs {row.need / GB:.1f} GiB per card, "
+                                       f"{row.charge / GB:.1f} GiB available")
                         continue
                     room = _free(f)
                     if best is None or room > best[1]:
-                        best = (i, room, trial, Placement(model, cluster.nodes[i].id, cards, max_len))
+                        best = (i, room, trial, Placement(
+                            model, cluster.nodes[i].id, cards, max_len, row.charge, room))
             if best is not None:
                 break
         if best is None:
             reasons = {failed[(i, model)].removeprefix(f"{model}: ") for i in capacity if (i, model) in failed}
             failures.append(f"{model}: " + ("; ".join(sorted(reasons)) if reasons else "fits on no node"
-                                            + ("" if capacity else " (no node answered)")))
+                                            + ("" if capacity else " (no node answered)"))
+                            + ("" if reasons else "".join(f"\n      node {n}: {r}" for n, r in why.items())))
             continue
         i, _, trial, placement = best
         data["nodes"][i]["models"] = trial["nodes"][i]["models"]

@@ -28,7 +28,7 @@ _INSTANCE_FIELDS = {
 }
 _DEFAULT_FIELDS = frozenset({"remote_dir", "models_root", "gpu_exporter"})
 _NODE_FIELDS = {
-    "host", "address", "gpu", "cards", "card_memory", "models", "hold",
+    "id", "host", "address", "gpu", "cards", "card_memory", "models", "hold",
     "gpu_exporter", "remote_dir", "models_root",
 }
 
@@ -171,6 +171,30 @@ def _remote_dir(host: str, value: str) -> str:
     return value
 
 
+_NODE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _node_ids(entries: list, hosts: list[str]) -> dict[str, str]:
+    """Host to node id: the entry's `id`, else derived from the host."""
+    fixed = {h: str(n["id"]).strip() for n, h in zip(entries, hosts, strict=True) if n.get("id") is not None}
+    for h, nid in fixed.items():
+        if not _NODE_ID.match(nid):
+            raise ValueError(f"nodes.yaml: {h}: id {nid!r} must be letters, digits, '.', '_' or '-'")
+    if len(set(hosts)) != len(hosts):
+        dup = next(h for h in hosts if hosts.count(h) > 1)
+        raise ValueError(f"nodes.yaml lists {dup} twice")
+    derived = {h: nid for nid, h in node_ids_for_hosts([h for h in hosts if h not in fixed]).items()}
+    out: dict[str, str] = {}
+    for h in hosts:
+        nid = fixed.get(h) or derived[h]
+        if h not in fixed and nid in fixed.values():
+            nid = h.split("@")[-1]
+        if nid in out.values():
+            raise ValueError(f"nodes.yaml: node id {nid!r} is used twice")
+        out[h] = nid
+    return out
+
+
 def load(path: Path | str, catalog: dict[str, ModelSpec]) -> Cluster:
     """nodes.yaml parsed against the catalogue."""
     return parse(yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}, catalog)
@@ -198,7 +222,7 @@ def parse(data: Any, catalog: dict[str, ModelSpec]) -> Cluster:
         if foreign:
             raise ValueError(f"nodes.yaml: {n['host']}: unknown fields {', '.join(foreign)}")
         hosts.append(str(n["host"]).strip())
-    ids = {host: nid for nid, host in node_ids_for_hosts(hosts).items()}
+    ids = _node_ids(entries, hosts)
     nodes = []
     for n, host in zip(entries, hosts, strict=True):
         gpu = str(n.get("gpu") or "").strip().lower()

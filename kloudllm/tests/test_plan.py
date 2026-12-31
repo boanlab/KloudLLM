@@ -63,7 +63,8 @@ def test_a_model_goes_to_the_node_with_more_room():
     cap = _capacity({"ops@10.0.0.11": (1, 32), "ops@10.0.0.12": (1, 96)})
     placed, failed = plan.place(data, CATALOG, ["bge-m3"], capacity_of=cap, binder=_binder, log=lambda _: None)
     assert failed == []
-    assert placed == [plan.Placement("bge-m3", "12")]
+    assert [(p.model, p.node, p.cards, p.max_len) for p in placed] == [("bge-m3", "12", (), 0)]
+    assert 0 < placed[0].charge and placed[0].free + placed[0].charge <= 96 * GB
     assert data["nodes"][1]["models"] == ["bge-m3"]
 
 
@@ -97,21 +98,32 @@ def test_what_fits_nowhere_is_reported_and_nothing_is_written():
     placed, failed = plan.place(data, CATALOG, ["qwen-image-2512", "nope"], capacity_of=cap,
                                 binder=_binder, log=lambda _: None)
     assert placed == []
-    assert failed == ["qwen-image-2512: fits on no node", "nope: not in kloudllm/models.yaml"]
+    assert [f.splitlines()[0] for f in failed] == ["qwen-image-2512: fits on no node",
+                                                   "nope: not in kloudllm/models.yaml"]
     assert data["nodes"][0]["models"] == []
 
 
-def test_a_placed_model_is_not_placed_again_unless_a_node_is_named():
+def test_what_fits_nowhere_says_why_per_node():
+    data = _data("ops@10.0.0.11")
+    _, failed = plan.place(data, CATALOG, ["qwen-image-2512"],
+                           capacity_of=_capacity({"ops@10.0.0.11": (1, 16)}), binder=_binder,
+                           log=lambda _: None)
+    assert failed[0].splitlines()[1].strip().startswith("node 11:") and "GiB" in failed[0]
+
+
+def test_a_placed_model_is_applied_again_not_placed_again_unless_a_node_is_named():
     data = _data("ops@10.0.0.11", "ops@10.0.0.12")
     cap = _capacity({"ops@10.0.0.11": (1, 96), "ops@10.0.0.12": (1, 96)})
-    plan.place(data, CATALOG, ["bge-m3"], capacity_of=cap, binder=_binder, log=lambda _: None)
+    first, _ = plan.place(data, CATALOG, ["bge-m3"], capacity_of=cap, binder=_binder, log=lambda _: None)
+    before = [list(n["models"]) for n in data["nodes"]]
     lines: list[str] = []
     placed, _ = plan.place(data, CATALOG, ["bge-m3"], capacity_of=cap, binder=_binder, log=lines.append)
-    assert placed == [] and "already on" in lines[0]
+    assert [(p.node, p.existing) for p in placed] == [(first[0].node, True)]
+    assert "already on" in lines[0] and [n["models"] for n in data["nodes"]] == before
     other = "11" if data["nodes"][1]["models"] else "12"
     placed, _ = plan.place(data, CATALOG, ["bge-m3"], key=other, capacity_of=cap, binder=_binder,
                            log=lambda _: None)
-    assert placed == [plan.Placement("bge-m3", other)]
+    assert [(p.model, p.node) for p in placed] == [("bge-m3", other)]
 
 
 def test_a_hold_node_is_never_chosen():
@@ -123,6 +135,23 @@ def test_a_hold_node_is_never_chosen():
     with pytest.raises(ValueError, match="hold"):
         plan.place(data, CATALOG, ["whisper-large-v3"], key="12", capacity_of=cap, binder=_binder,
                    log=lambda _: None)
+
+
+def test_a_model_on_a_hold_node_alone_is_not_copied_silently():
+    data = _data("ops@10.0.0.11", "ops@10.0.0.12")
+    data["nodes"][1].update(hold=True, models=["bge-m3"])
+    cap = _capacity({"ops@10.0.0.11": (1, 96), "ops@10.0.0.12": (1, 96)})
+    placed, failed = plan.place(data, CATALOG, ["bge-m3"], capacity_of=cap, binder=_binder, log=lambda _: None)
+    assert placed == [] and "hold node 12" in failed[0]
+    placed, _ = plan.place(data, CATALOG, ["bge-m3"], key="11", capacity_of=cap, binder=_binder,
+                           log=lambda _: None)
+    assert placed[0].node == "11"
+
+
+def test_removing_a_node_keeps_the_other_ids():
+    data = {"nodes": [{"host": "ops@10.0.0.11"}, {"host": "ops@10.1.0.11"}]}
+    plan.remove_node(data, CATALOG, "10.1.0.11")
+    assert [n.id for n in nodes.parse(data, CATALOG).nodes] == ["10.0.0.11"]
 
 
 def test_an_unreachable_node_is_skipped():
@@ -167,3 +196,32 @@ def test_a_model_without_metadata_reports_why():
         raise FileNotFoundError(f"{spec.id}: config.json unreachable")
     _, failed = plan.place(data, CATALOG, ["bge-m3"], capacity_of=cap, binder=no_hub, log=lambda _: None)
     assert failed == ["bge-m3: config.json unreachable"]
+
+
+def test_adding_a_node_pins_the_ids_of_the_others():
+    data = _data("ops@10.0.0.11")
+    assert plan.add_node(data, CATALOG, "ops@10.1.0.11")
+    ids = [n.id for n in nodes.parse(data, CATALOG).nodes]
+    assert ids == ["11", "10.1.0.11"] and data["nodes"][0]["id"] == "11"
+
+
+def test_adding_a_listed_node_updates_its_address_and_dir():
+    data = _data()
+    assert plan.add_node(data, CATALOG, "localhost", "10.0.0.4")
+    assert not plan.add_node(data, CATALOG, "localhost", "10.0.0.5", "/srv/kloudllm")
+    assert data["nodes"][0]["address"] == "10.0.0.5"
+    assert nodes.parse(data, CATALOG).nodes[0].remote_dir == "/srv/kloudllm"
+
+
+def test_an_explicit_node_id_is_kept_and_must_be_unique():
+    data = {"nodes": [{"id": "a", "host": "ops@10.0.0.11"}, {"id": "a", "host": "ops@10.0.0.12"}]}
+    with pytest.raises(ValueError, match="used twice"):
+        nodes.parse(data, CATALOG)
+    data["nodes"][1]["id"] = "b"
+    assert [n.id for n in nodes.parse(data, CATALOG).nodes] == ["a", "b"]
+
+
+def test_a_new_node_whose_id_is_taken_is_refused_clearly():
+    data = {"nodes": [{"id": "10.1.0.11", "host": "ops@a"}, {"id": "11", "host": "ops@b"}]}
+    with pytest.raises(ValueError, match="is taken"):
+        plan.add_node(data, CATALOG, "ops@10.1.0.11")

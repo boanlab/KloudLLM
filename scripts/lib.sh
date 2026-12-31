@@ -1069,11 +1069,14 @@ is_local_host() {
   return 1
 }
 
+# SSH to the nodes: key login only, new host keys accepted
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10)
+
 # Repo push to a node, minus runtime data, secrets, node-owned files
 rsync_push() {
   local host="$1" dir="$2"
   # --delete guard: target absent, a KloudLLM checkout, or only node-owned files
-  if ! ssh -n -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 "$host" \
+  if ! ssh -n "${SSH_OPTS[@]}" "$host" \
       "d=$(printf '%q' "$dir"); [ ! -e \"\$d\" ] || [ -f \"\$d/scripts/node.sh\" ] \
        || [ -z \"\$(ls -A \"\$d\" | grep -vxE '\\.env(\\.tmp)?|compose\\.(node|check)\\.yml')\" ]"; then
     err "${host}:${dir} holds other files — not a KloudLLM checkout; set remote_dir to a dedicated directory"
@@ -1096,19 +1099,39 @@ rsync_push() {
     "${__PROJECT_DIR}/" "${host}:${dir}/"
 }
 
-# Orchestrator .env keys a GPU node gets
+# Orchestrator .env keys a GPU node gets, and keeps equal to the orchestrator's
 NODE_ENV_KEY_RE='^(HF_TOKEN|KLOUDLLM_IMAGE_[A-Z0-9_]*|GPU_EXPORTER_PORT)='
 
-# Node .env seed when absent
-rsync_push_env_if_absent() {
-  local host="$1" dir="$2" root="$3" tmp rc=0
+# Those keys' non-empty lines in the orchestrator .env
+node_env_lines() {
+  grep -E "$NODE_ENV_KEY_RE" "${__PROJECT_DIR}/.env" 2>/dev/null | grep -v '^[^=]*=$' || true
+}
+
+# Node .env: seeded when absent, else its orchestrator-owned keys rewritten when they differ.
+# Values go over stdin, never argv; the changed key names come back.
+push_node_env() {
+  local host="$1" dir="$2" root="$3" tmp rc=0 changed
   if ssh_run "$host" "$dir" "test -f .env" 2>/dev/null; then
-    echo "  → ${host}: .env exists, keeping node-local settings"
+    changed="$(node_env_lines | ssh "${SSH_OPTS[@]}" "$host" \
+      "cd '${dir}' && umask 077 && re='${NODE_ENV_KEY_RE}' && new=\"\$(cat)\" \
+        && old=\"\$(grep -E \"\$re\" .env | grep -v '^[^=]*=\$' | sort)\" \
+        && cur=\"\$(printf '%s\\n' \"\$new\" | grep . | sort)\" \
+        && if [ \"\$old\" != \"\$cur\" ]; then \
+             { grep -Ev \"\$re\" .env || true; [ -z \"\$cur\" ] || printf '%s\\n' \"\$cur\"; } > .env.tmp && mv .env.tmp .env \
+             && printf '%s\\n%s\\n' \"\$old\" \"\$cur\" | grep . | sort | uniq -u | cut -d= -f1 | sort -u | paste -sd, -; fi")" \
+      || { warn "${host}: .env not updated"; return 0; }
+    if [[ -n "$changed" ]]; then
+      echo "  → ${host}: .env updated (${changed//,/, })"
+      if [[ ",$changed," == *,GPU_EXPORTER_PORT,* ]]; then
+        ssh_run "$host" "$dir" "./scripts/node.sh exporter up" >/dev/null \
+          || warn "${host}: gpu-exporter not restarted — setup.sh nodes exporter up"
+      fi
+    fi
     return 0
   fi
   echo "  → ${host}: seeding .env (none present)"
   tmp="$(umask 077; mktemp)"
-  grep -E "$NODE_ENV_KEY_RE" "${__PROJECT_DIR}/.env" > "$tmp" || true
+  node_env_lines > "$tmp"
   echo "VLLM_MODELS_ROOT=${root}" >> "$tmp"
   rsync -az --chmod=F600 --rsync-path="mkdir -p '${dir}' && rsync" "$tmp" "${host}:${dir}/.env" || rc=$?
   rm -f "$tmp"
@@ -1118,7 +1141,6 @@ rsync_push_env_if_absent() {
 # Command in the node's checkout; -n keeps the caller's stdin
 ssh_run() {
   local host="$1" dir="$2"; shift 2
-  ssh -n -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 \
-    -o ServerAliveInterval=30 "$host" \
+  ssh -n "${SSH_OPTS[@]}" -o ServerAliveInterval=30 "$host" \
     "set -e; cd '${dir}' && $*"
 }

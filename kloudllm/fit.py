@@ -172,7 +172,7 @@ def evaluate(node: Node, capacity: Capacity, bound: dict[str, ModelSpec],
                                     f"(setup.sh nodes download --node {node.id})")
             else:
                 row.notes.append(f"weights not downloaded yet: {node.models_root}/{spec.dir} "
-                                 f"(setup.sh nodes download, or setup.sh all, before apply)")
+                                 f"(setup.sh deploy downloads them)")
         if not inst.cards and capacity.card_count > 1:
             row.notes.append(f"no `cards`: takes card{'s' if len(cards) > 1 else ''} "
                              f"{', '.join(map(str, cards))}")

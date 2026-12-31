@@ -76,6 +76,7 @@ def test_compose_gives_metrics_shim_only_the_endpoint_settings():
 def test_compose_gives_the_portal_no_secret():
     portal = yaml.safe_load(COMPOSE)["services"]["portal"]
     assert set(portal["environment"]) <= {"PORTAL_PUBLIC_URL", "PORTAL_KEY_CONTACT", "PORTAL_TITLE",
+                                          "PORTAL_STATUS_TTL",
                                           "CONCURRENCY_GATE_CAPS"}  # caps, not a secret
     assert all(v.endswith(":ro") for v in portal["volumes"])
     assert "litellm-data" not in portal["networks"]
