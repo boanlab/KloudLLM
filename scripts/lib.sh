@@ -1089,6 +1089,7 @@ rsync_push() {
     --exclude='.env.bak*' \
     --exclude='data/' \
     --exclude='nodes.yaml' \
+    --exclude='nodes.yaml.bak' \
     --exclude='compose.node.yml' \
     --exclude='compose.check.yml' \
     --exclude='services/litellm/config.yaml' \
