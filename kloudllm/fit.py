@@ -71,15 +71,14 @@ class NodeFit:
         """No SSH connection (not a failed probe)."""
         return self.capacity is None and any(inventory.UNREACHABLE in p for p in self.problems)
 
-    def gpu_utils(self) -> dict[str, float]:
-        """--gpu-memory-utilization by instance name."""
-        return {r.instance.name: r.gpu_util for r in self.rows if r.gpu_util is not None}
-
 
 def probed_capacity(node: Node) -> tuple[Optional[Capacity], str]:
     """(capacity, error) of a node read over SSH."""
-    probe = inventory.probe_node(node.id, node.host, models_root=node.models_root)
+    probe = inventory.probe_node(node.host, models_root=node.models_root)
     if not probe.alive:
+        faults = [e for e in probe.raw_errors if e.startswith(inventory.GPU_RESET)]
+        if faults:
+            return None, "; ".join(faults)
         return None, "no answer: " + ("; ".join(probe.raw_errors) or "ssh failed")
     spec: NodeSpec = probe.spec
     count = max(1, spec.gpu_count)
@@ -135,7 +134,7 @@ def bind(spec: ModelSpec, node: Node, capacity: Capacity, *, remote: bool) -> Mo
     if spec.is_omni:
         if not weight:
             raise FileNotFoundError(f"{spec.id}: declare `weight` in models.yaml or download it first")
-        return spec.bind(model_metadata.image_metadata(spec.id, weight))
+        return spec.bind(model_metadata.image_metadata(weight))
     metadata = model_metadata.fetch(
         spec.hf_repo,
         probe_host=node.host if on_node else None,

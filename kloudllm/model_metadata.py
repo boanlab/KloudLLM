@@ -176,12 +176,9 @@ def _estimate_weight_bytes(cfg: dict, dtype: Dtype) -> int:
     return int(total_params * dtype.bytes_per_elem)
 
 
-def image_metadata(model_id: str, weight_bytes: int) -> ModelMetadata:
+def image_metadata(weight_bytes: int) -> ModelMetadata:
     """Weight-only metadata for an omni model."""
-    return ModelMetadata(
-        model_id=model_id, n_layers=0, n_kv_heads=0, head_dim=0,
-        weight_dtype=Dtype.BF16, weight_bytes=weight_bytes,
-    )
+    return ModelMetadata(n_layers=0, n_kv_heads=0, head_dim=0, weight_bytes=weight_bytes)
 
 
 def fetch(
@@ -209,11 +206,9 @@ def fetch(
     weight_bytes = on_disk_weight_bytes or _estimate_weight_bytes(cfg, dtype)
     sliding_layers, sliding_window = _count_sliding_layers(cfg)
     return ModelMetadata(
-        model_id=model_id,
         n_layers=_count_kv_bearing_layers(cfg),
         n_kv_heads=_resolve_kv_heads(cfg),
         head_dim=_resolve_head_dim(cfg),
-        weight_dtype=dtype,
         weight_bytes=weight_bytes,
         kv_latent_dim=_resolve_kv_latent_dim(cfg),
         native_ctx=_resolve_native_ctx(cfg),

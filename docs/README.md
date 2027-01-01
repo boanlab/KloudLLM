@@ -42,9 +42,11 @@ GPU node (nodes.yaml): kloudllm-<model> per instance + gpu-exporter
 ./scripts/setup.sh models                  # where each model runs
 ./scripts/setup.sh nodes add|remove|status|check|apply|prune
 ./scripts/setup.sh config                  # regenerate the LiteLLM config
+./scripts/setup.sh urls                    # addresses for clients
 ./scripts/setup.sh stop|start              # stop / resume, data kept
 ./scripts/setup.sh clean                   # destructive: containers, data
-./scripts/manage.sh app create|rotate --name <app>
+./scripts/manage.sh app create|rotate|delete --name <app>
+./scripts/manage.sh team|user|key ...      # teams, users, keys (--help)
 ./scripts/manage.sh user usage             # spend vs budgets
 ```
 

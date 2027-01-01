@@ -8,7 +8,7 @@ import pytest
 import yaml
 
 from kloudllm import catalog, fit, nodes, plan
-from kloudllm.types import GB, Dtype, ModelMetadata
+from kloudllm.types import GB, ModelMetadata
 
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = catalog.load(ROOT / "kloudllm" / "models.yaml")
@@ -18,8 +18,8 @@ def _binder(spec, node, capacity):
     if spec.is_omni:
         return fit.bind(spec, node, capacity, remote=False)
     weight = {"qwen3.8-27b": 21 * GB}.get(spec.id, 2 * GB)
-    return spec.bind(ModelMetadata(model_id=spec.hf_repo, n_layers=16, n_kv_heads=4, head_dim=256,
-                                   weight_dtype=Dtype.BF16, weight_bytes=weight, native_ctx=262144))
+    return spec.bind(ModelMetadata(n_layers=16, n_kv_heads=4, head_dim=256,
+                                   weight_bytes=weight, native_ctx=262144))
 
 
 def _capacity(cards: dict[str, tuple[int, int]]):

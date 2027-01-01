@@ -197,11 +197,3 @@ class ConcurrencyGate(CustomLogger):
 
 
 gate_instance = ConcurrencyGate()
-
-# Self-registration for configs that only import the module
-try:
-    import litellm as _litellm
-    if gate_instance not in _litellm.callbacks:
-        _litellm.callbacks.append(gate_instance)
-except Exception:
-    log.exception("concurrency gate: self-register failed")

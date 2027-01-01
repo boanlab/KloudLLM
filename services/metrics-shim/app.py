@@ -20,7 +20,7 @@ LOG = logging.getLogger("metrics-shim")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
 
 #: Under the portal's 3 s timeout
-SCRAPE_TIMEOUT_SEC = float(os.getenv("SCRAPE_TIMEOUT_SEC", "2.5"))
+SCRAPE_TIMEOUT_SEC = 2.5
 #: Cache lifetime of gpu-exporter hostnames; shorter after a failed lookup
 HOSTNAME_TTL_SEC = 300.0
 HOSTNAME_RETRY_SEC = 30.0

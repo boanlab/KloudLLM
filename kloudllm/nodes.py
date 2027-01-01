@@ -60,7 +60,7 @@ class Node:
     #: Gateway-facing address; SSH host without user@ by default
     address: str
     instances: tuple[Instance, ...] = ()
-    #: Card class; "" until probed
+    #: Declared card class (`gpu:`); "" when undeclared
     gpu_class: str = ""
     #: Offline estimate: card count and per-card memory
     card_count: int = 0

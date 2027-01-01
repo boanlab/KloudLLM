@@ -9,6 +9,7 @@
 # Generated per deployment from the *.example templates
 services/litellm/config.yaml
 nodes.yaml
+nodes.yaml.bak
 compose.node.yml
 compose.check.yml
 

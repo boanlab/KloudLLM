@@ -1089,6 +1089,7 @@ rsync_push() {
     --exclude='.env.bak*' \
     --exclude='data/' \
     --exclude='nodes.yaml' \
+    --exclude='nodes.yaml.bak' \
     --exclude='compose.node.yml' \
     --exclude='compose.check.yml' \
     --exclude='services/litellm/config.yaml' \
@@ -1107,8 +1108,8 @@ node_env_lines() {
   grep -E "$NODE_ENV_KEY_RE" "${__PROJECT_DIR}/.env" 2>/dev/null | grep -v '^[^=]*=$' || true
 }
 
-# Node .env: seeded when absent, else its orchestrator-owned keys rewritten when they differ.
-# Values go over stdin, never argv; the changed key names come back.
+# Node .env: seeded when absent, else orchestrator-owned keys rewritten when they differ;
+# values via stdin, never argv; prints the changed key names
 push_node_env() {
   local host="$1" dir="$2" root="$3" tmp rc=0 changed
   if ssh_run "$host" "$dir" "test -f .env" 2>/dev/null; then

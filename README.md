@@ -13,9 +13,10 @@ per application. Keep it inside a private network ([SECURITY.md](SECURITY.md)).
 | Orchestrator | Linux, Docker (Compose v2), Python 3.11+, git |
 | GPU node (optional) | Debian/Ubuntu, NVIDIA driver R580+, passwordless sudo |
 
-The orchestrator also uses `jq curl rsync ssh`. Without a GPU node, set
-`OPENROUTER_API_KEY` in `.env` and skip steps 3–4.
+The orchestrator also uses `jq`, `curl`, `rsync` and `ssh`.
 Details: [docs/prerequisites.md](docs/prerequisites.md).
+
+Without a GPU node, use OpenRouter only (step 2) and skip steps 3–4.
 
 ## Deploy from scratch
 
@@ -31,8 +32,13 @@ git clone https://github.com/boanlab/KloudLLM.git && cd KloudLLM
 ./scripts/setup.sh up
 ```
 
-The first run creates `.env` with generated secrets. For OpenRouter, set
-`OPENROUTER_API_KEY` in `.env` and run `up` again.
+The first run creates `.env` with generated secrets.
+
+To use OpenRouter, set `OPENROUTER_API_KEY` in `.env`, then start again:
+
+```bash
+./scripts/setup.sh up
+```
 
 **3. Add a GPU node** (once per node)
 
@@ -48,9 +54,13 @@ the firewall and prints the node's id (here `11`).
 
 ```bash
 ./scripts/setup.sh models                                  # deployable models
-./scripts/setup.sh deploy qwen3.8-27b --node 11 --dry-run  # does it fit?
+./scripts/setup.sh deploy qwen3.8-27b --node 11 --dry-run  # does it fit on node 11?
 ./scripts/setup.sh deploy qwen3.8-27b bge-m3               # deploy
 ```
+
+`--node` takes the node's id from step 3, not its address: `nodes add` names
+a node by the last octet of its IPv4 address (`ops@10.0.0.11` → `11`) or by
+the first label of its hostname. `./scripts/setup.sh models` lists the ids.
 
 - `--dry-run` shows the node, card and memory, or why it does not fit, and
   changes nothing. Without `--node`, the node with the most room is chosen.
@@ -78,8 +88,8 @@ setup guides for coding agents; it needs no key.
 ## Next
 
 - Upgrade: `git pull && ./scripts/setup.sh upgrade`
-- Stop a model or drop a node: `setup.sh undeploy <model>`,
-  `setup.sh nodes remove <node>`
+- Stop a model: `./scripts/setup.sh undeploy <model>`
+- Drop a node: `./scripts/setup.sh nodes remove <node>`
 - Backup, key rotation, model changes: [operations](docs/operations.md)
 - All commands: `./scripts/setup.sh --help`, `./scripts/manage.sh --help`
 - Models, API, troubleshooting: [docs/](docs/README.md)

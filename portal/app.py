@@ -16,15 +16,9 @@ from status import Poller
 HERE = Path(__file__).parent
 PREFIX = "/portal"
 
-CATALOG = Catalog(
-    os.getenv("PORTAL_LITELLM_CONFIG", "/config/litellm/config.yaml"),
-    os.getenv("PORTAL_MODEL_CATALOG", "/config/kloudllm/models.yaml"),
-)
-POLLER = Poller(
-    os.getenv("PORTAL_METRICS_URL", "http://metrics-shim:9200"),
-    os.getenv("PORTAL_LITELLM_URL", "http://litellm:8000"),
-    ttl=float(os.getenv("PORTAL_STATUS_TTL", "5")),
-)
+CATALOG = Catalog("/config/litellm/config.yaml", "/config/kloudllm/models.yaml")
+POLLER = Poller("http://metrics-shim:9200", "http://litellm:8000",
+                ttl=float(os.getenv("PORTAL_STATUS_TTL", "5")))
 #: Example origin; request origin when unset
 PUBLIC_URL = os.getenv("PORTAL_PUBLIC_URL", "").rstrip("/")
 KEY_CONTACT = os.getenv("PORTAL_KEY_CONTACT") or "KloudLLM 운영자"

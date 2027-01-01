@@ -13,7 +13,6 @@ import yaml
 
 def _load_gate_module():
     litellm = types.ModuleType("litellm")
-    litellm.callbacks = []
     integrations = types.ModuleType("litellm.integrations")
     custom_logger = types.ModuleType("litellm.integrations.custom_logger")
 

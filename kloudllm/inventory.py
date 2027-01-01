@@ -133,6 +133,28 @@ def _probe_gpu_class(host: str) -> str:
     return _classify_gpu_name(out or "")
 
 
+#: Error marker for a card the driver has taken out of service
+GPU_RESET = "GPU reset required"
+
+#: gpu_recovery_action values that mean the card works
+_RECOVERY_OK = {"none", "n/a", "[n/a]", "[not supported]", ""}
+
+
+def _probe_gpu_recovery(host: str) -> list[str]:
+    """GPU_RESET errors for cards the driver wants reset (after an Xid); [] if unknown."""
+    rc, out, _ = _ssh(host, "nvidia-smi --query-gpu=index,gpu_recovery_action "
+                            "--format=csv,noheader 2>/dev/null")
+    if rc != 0:
+        return []  # older driver: field unsupported
+    faults = []
+    for line in out.splitlines():
+        index, _, action = (p.strip() for p in line.partition(","))
+        if action.lower() not in _RECOVERY_OK:
+            faults.append(f"{GPU_RESET}: card {index} recovery action '{action}' "
+                          "(nvidia-smi -q, dmesg | grep Xid) — reboot the node")
+    return faults
+
+
 def _probe_arch(host: str) -> str:
     """"amd64" | "arm64" | "" on probe failure."""
     rc, out, _ = _ssh(host, "uname -m")
@@ -171,12 +193,12 @@ def _probe_card_sizes(host: str) -> tuple[tuple[int, ...], bool]:
     return (), False
 
 
-def probe_node(node_id: str, host: str, *, models_root: Optional[str] = None) -> NodeProbe:
+def probe_node(host: str, *, models_root: Optional[str] = None) -> NodeProbe:
     """Node probe, repeated once if it answers but looks dead."""
-    probe = _probe_node_once(node_id, host, models_root=models_root)
+    probe = _probe_node_once(host, models_root=models_root)
     # SSH failures already retried in _ssh
     if not probe.alive and UNREACHABLE not in probe.raw_errors:
-        probe = _probe_node_once(node_id, host, models_root=models_root)
+        probe = _probe_node_once(host, models_root=models_root)
     return probe
 
 
@@ -184,13 +206,12 @@ def probe_node(node_id: str, host: str, *, models_root: Optional[str] = None) ->
 UNREACHABLE = "unreachable over SSH"
 
 
-def _probe_node_once(node_id: str, host: str, *, models_root: Optional[str] = None) -> NodeProbe:
+def _probe_node_once(host: str, *, models_root: Optional[str] = None) -> NodeProbe:
     # Connection test first: one timeout per dead node
     rc, _, err = _ssh(host, "true", attempts=2)
     if rc == SSH_FAILED or rc == 124:
         detail = (err or "").strip().splitlines()[-1:] or [""]
-        return NodeProbe(spec=NodeSpec(node_id=node_id, hostname=host, gpu_class="unknown",
-                                       total_vram_bytes=0),
+        return NodeProbe(spec=NodeSpec(gpu_class="unknown", total_vram_bytes=0),
                          alive=False, raw_errors=(UNREACHABLE, *filter(None, detail)))
     errors: list[str] = []
     listed = _probe_running_containers(host)
@@ -213,6 +234,11 @@ def _probe_node_once(node_id: str, host: str, *, models_root: Optional[str] = No
     alive = listed is not None and total_vram > 0
     if listed is not None and not total_vram:
         errors.append("GPU memory could not be read")
+    # A faulted card fails every CUDA context: no instance would start
+    faults = _probe_gpu_recovery(host)
+    if faults:
+        errors[:0] = faults
+        alive = False
 
     usable = max(0, total_vram - _UNIFIED_RESERVE_BYTES) if unified and total_vram else None
     if card_sizes and len(set(card_sizes)) > 1:
@@ -228,8 +254,6 @@ def _probe_node_once(node_id: str, host: str, *, models_root: Optional[str] = No
     foreign_by_card = tuple(by_card.get(i, 0) for i in range(max(1, gpu_count)))
 
     spec = NodeSpec(
-        node_id=node_id,
-        hostname=host,
         gpu_class=gpu_class,
         total_vram_bytes=total_vram,
         usable_vram_bytes=usable,

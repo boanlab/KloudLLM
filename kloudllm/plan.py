@@ -64,7 +64,7 @@ def write(path: Path, data: dict) -> None:
     tmp.replace(path)
 
 
-def _index(data: dict, cluster: nodes.Cluster, key: str) -> int:
+def _index(cluster: nodes.Cluster, key: str) -> int:
     node = cluster.node(key)
     return next(i for i, n in enumerate(cluster.nodes) if n.id == node.id)
 
@@ -112,7 +112,7 @@ def add_node(data: dict, catalog: dict[str, ModelSpec], host: str,
 def remove_node(data: dict, catalog: dict[str, ModelSpec], key: str) -> str:
     """Node removed; its id."""
     cluster = nodes.parse(data, catalog)
-    i = _index(data, cluster, key)
+    i = _index(cluster, key)
     node_id = cluster.nodes[i].id
     _pin_ids(data, cluster)
     del data["nodes"][i]
@@ -127,7 +127,7 @@ def unplace(data: dict, catalog: dict[str, ModelSpec], models: list[str],
             key: Optional[str] = None) -> list[tuple[str, str]]:
     """Instances of ``models`` removed (on one node with ``key``); (node id, model) pairs."""
     cluster = nodes.parse(data, catalog)
-    targets = [_index(data, cluster, key)] if key else range(len(cluster.nodes))
+    targets = [_index(cluster, key)] if key else range(len(cluster.nodes))
     removed = []
     for i in targets:
         raw = data["nodes"][i]
@@ -163,7 +163,7 @@ def place(data: dict, catalog: dict[str, ModelSpec], models: list[str], *,
     """Each model added to the node with the most room left; (placements, failures)."""
     bind = binder or (lambda spec, node, cap: fit.bind(spec, node, cap, remote=True))
     cluster = nodes.parse(data, catalog)
-    candidates = [_index(data, cluster, key)] if key else [
+    candidates = [_index(cluster, key)] if key else [
         i for i, n in enumerate(cluster.nodes) if not n.hold]
     if key and cluster.nodes[candidates[0]].hold:
         raise ValueError(f"node {cluster.nodes[candidates[0]].id} is on hold")

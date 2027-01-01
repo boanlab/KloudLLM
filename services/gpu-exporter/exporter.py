@@ -10,11 +10,12 @@ import socket
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PORT = int(os.environ.get("PORT", "9835"))
-PROC = os.environ.get("PROC_ROOT", "/proc")
-SMI_TIMEOUT = float(os.environ.get("SMI_TIMEOUT_SEC", "5"))
-# Host /etc/hostname, mounted read-only
-HOSTNAME_FILE = os.environ.get("HOSTNAME_FILE", "/host/etc/hostname")
+PORT = 9835
+PROC = "/proc"
+#: Seconds
+SMI_TIMEOUT = 5.0
+#: Host /etc/hostname, mounted read-only
+HOSTNAME_FILE = "/host/etc/hostname"
 
 #: nvidia-smi field → (metric, scale to base unit)
 FIELDS: list[tuple[str, str | None, float]] = [
@@ -97,9 +98,8 @@ def _read(path: str) -> str:
 
 
 def node_name() -> str:
-    """NODE_NAME, else the mounted host /etc/hostname, else the container's own."""
-    name = os.environ.get("NODE_NAME", "").strip() or _read(HOSTNAME_FILE).strip()
-    return name or socket.gethostname()
+    """Host /etc/hostname, else the container's own."""
+    return _read(HOSTNAME_FILE).strip() or socket.gethostname()
 
 
 def render() -> str:

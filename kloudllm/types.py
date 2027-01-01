@@ -26,13 +26,11 @@ class Dtype(str, Enum):
 class ModelMetadata:
     """Architecture facts from the checkpoint's config.json."""
 
-    model_id: str
     #: Full-attention (KV-bearing) layers
     n_layers: int
     #: KV heads (GQA)
     n_kv_heads: int
     head_dim: int
-    weight_dtype: Dtype
     weight_bytes: int
     #: MLA latent width per layer
     kv_latent_dim: Optional[int] = None
@@ -61,9 +59,6 @@ def default_reserve_bytes(total_vram_bytes: int) -> int:
 class NodeSpec:
     """Capacity of a probed GPU node."""
 
-    node_id: str
-    #: SSH target
-    hostname: str
     #: "gb10", "pro5000", ...
     gpu_class: str
     #: Memory of one card

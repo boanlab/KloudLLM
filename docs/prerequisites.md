@@ -13,7 +13,7 @@ a GPU node itself.
 |---|---|---|
 | OS | Linux amd64 or arm64 | Linux amd64 or arm64 |
 | Docker | Compose v2 | By `nodes add` |
-| Utilities | `jq curl rsync ssh` | By `nodes add` |
+| Utilities | `jq`, `curl`, `rsync`, `ssh` | By `nodes add` |
 | Python | 3.11+, PyYAML | 3, PyYAML (by `nodes add`) |
 | Disk | 50 GB | Weights + ~35 GB of images |
 | RAM | 16 GB + 600 MB per worker | 16 GB+ (see below) |
@@ -27,11 +27,22 @@ a GPU node itself.
 - Gateway port: private network only. Node ports: the orchestrator only
   ([firewall](#firewall)).
 - macOS and Windows are unsupported.
-- No Docker on the orchestrator yet:
-  `curl -fsSL https://get.docker.com | sh && sudo usermod -aG docker $USER`.
+- No Docker on the orchestrator yet: see [Docker on the orchestrator](#docker-on-the-orchestrator).
 - Model servers require `NODE_API_KEY` on `/v1` only; `/health`, `/metrics`,
   `/tokenize`, `/rerank`, `/score`, `/pooling`, `/classify` are open, so
   [firewall](#firewall) the node ports.
+
+### Docker on the orchestrator
+
+```bash
+curl -fsSL https://get.docker.com | sh
+sudo usermod -aG docker $USER
+newgrp docker            # or log out and in
+docker ps                # no "permission denied"
+```
+
+The `docker` group applies from the next login; until then `setup.sh up`
+stops with a note to log in again.
 
 ## GPU nodes
 
@@ -40,7 +51,8 @@ a GPU node itself.
 | NVIDIA GPU | GB10, RTX 5090, RTX PRO 5000/6000 Blackwell |
 | NVIDIA driver | R580+ (CUDA 13 image) |
 
-- Other cards are `unsupported`; `node.sh install` warns.
+- Other cards: `node.sh install` warns that they are outside the supported
+  list.
 - Models with `gpu_classes` (e.g. `qwen3.8-flash`: GB10 or RTX PRO 6000) fail
   the dry-run elsewhere. What fits: [GPU memory](gpu-memory.md#per-card-class).
 - `node.sh install` checks GPU passthrough and CUDA in the built image.
@@ -59,7 +71,7 @@ ssh-copy-id <user>@<gpu-node>                 # once, with the node's password
 
 1. Checks key login and passwordless sudo; prints the exact fix if either
    is missing.
-2. Installs what is missing over apt: `jq curl rsync python3-yaml`, `uv`,
+2. Installs what is missing over apt: `jq`, `curl`, `rsync`, `python3-yaml`, `uv`,
    Docker (get.docker.com), the NVIDIA Container Toolkit; stops if
    `nvidia-smi` does not work.
 3. Lists the node in `nodes.yaml` and prints its id. For an `~/.ssh/config`
@@ -71,14 +83,28 @@ ssh-copy-id <user>@<gpu-node>                 # once, with the node's password
 6. Shows the node's cards and free memory.
 
 `--remote-dir <dir>` puts the checkout elsewhere than `~/KloudLLM`. Rerunning
-`nodes add` repairs a node and updates `--address` and `--remote-dir`. Then
-`./scripts/setup.sh deploy <model>...`. Weights download on demand;
-`download` resumes an interrupted transfer (`.kloudllm-downloading` marks it).
+`nodes add` repairs a node and updates `--address` and `--remote-dir`.
 
-The orchestrator can be a GPU node too: `ssh-copy-id <user>@localhost`, then
-`nodes add <user>@localhost`. It
-keeps the node's files in this checkout and gets its LAN IP as `address`; a
-user just added to the `docker` group logs in again first.
+Then deploy models ([models](models.md#deploying)):
+
+```bash
+./scripts/setup.sh deploy <model>...
+```
+
+Weights download on demand; `nodes download` resumes an interrupted transfer
+(`.kloudllm-downloading` marks it). One download runs per model: a second one
+waits for it. Interrupting `deploy` (or losing the SSH session) stops the
+download on the node within seconds.
+
+The orchestrator can be a GPU node too:
+
+```bash
+ssh-copy-id <user>@localhost
+./scripts/setup.sh nodes add <user>@localhost
+```
+
+It keeps the node's files in this checkout and gets its LAN IP as `address`.
+A user just added to the `docker` group logs in again first.
 
 On a node directly: `./scripts/node.sh install|download|models|status`
 (`--help`).

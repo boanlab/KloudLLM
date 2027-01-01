@@ -8,8 +8,7 @@ from kloudllm.types import GB, Dtype, ModelMetadata
 
 def _meta(**kw) -> ModelMetadata:
     base = dict(
-        model_id="test/model", n_layers=40, n_kv_heads=8, head_dim=128,
-        weight_dtype=Dtype.NVFP4, weight_bytes=20 * GB, native_ctx=131072,
+        n_layers=40, n_kv_heads=8, head_dim=128, weight_bytes=20 * GB, native_ctx=131072,
     )
     base.update(kw)
     return ModelMetadata(**base)
