@@ -216,8 +216,9 @@ application gets a team and a key:
 - **Access**: no key or an unknown key: 401. A model outside the team's
   list: 403. `GET /v1/models` lists what the key may call.
 - **Team** `app-<name>`: no `--models` means every model, now and later. A
-  list stays as given; `manage.sh team models --id <id> --models a,b`
-  replaces it (`all` lifts it), `manage.sh team sync` drops retired models.
+  list stays as given:
+  - `manage.sh team models --id <id> --models a,b` replaces it (`all` lifts it).
+  - `manage.sh team sync` drops retired models.
 - **Key** `app-<name>-key`: carries the team's budget and `--rpm`/`--tpm`.
   Without limits it gets the ceiling `upperbound_key_generate_params` (5000
   RPM, 10M TPM); a team limit above it is capped with a warning.

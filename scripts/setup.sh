@@ -96,6 +96,18 @@ step_env_check() {
   ok "OS / ARCH: $(detect_os) / $(detect_arch)"
   command -v docker &>/dev/null || { err "docker not found. curl -fsSL https://get.docker.com | sh"; exit 1; }
   docker compose version &>/dev/null || { err "docker compose v2 is required"; exit 1; }
+  # Daemon reachability from this shell (the CLI alone works without it)
+  local dinfo
+  if ! dinfo="$(docker info 2>&1 >/dev/null)"; then
+    if grep -qi "permission denied" <<<"$dinfo"; then
+      err "$(id -un) cannot use the docker socket (not in the docker group, or not applied yet)"
+      echo "  → sudo usermod -aG docker $(id -un), then log out and in (or: newgrp docker), then rerun"
+    else
+      err "docker daemon not reachable: ${dinfo%%$'\n'*}"
+      echo "  → sudo systemctl start docker"
+    fi
+    exit 1
+  fi
   ok "docker $(docker --version | awk '{print $3}' | tr -d ,)"
   local free; free="$(get_free_disk_gb)"
   (( free < 20 )) && warn "${free}GB free disk — may be too little to build images" || ok "${free}GB free disk"
@@ -307,6 +319,17 @@ refresh_litellm() {
   KLOUDLLM_VLLM_WAIT_TIMEOUT="${KLOUDLLM_VLLM_WAIT_TIMEOUT:-120}" step_wait_vllm
   step_gen_configs
   step_apply_configs
+  warn_stack_down
+}
+
+# Warning when the stack is down (deploy does not start it)
+warn_stack_down() {
+  if ! docker info >/dev/null 2>&1; then
+    warn "cannot see the stack: docker is not usable in this shell (docker group: log out and in) — the new config applies at ./scripts/setup.sh up"
+  elif [[ -z "$(docker compose ps -q --status running litellm 2>/dev/null)" ]]; then
+    warn "the stack is not running: no model is served until ./scripts/setup.sh up"
+  fi
+  return 0
 }
 
 # ───────────────────────── node and model lifecycle ─────────────────────────

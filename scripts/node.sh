@@ -232,16 +232,58 @@ cmd_install() {
 
 # ───────────────────────── download ─────────────────────────
 
+# A process and every descendant
+kill_tree() {  # $1=pid
+  local c
+  for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+  kill -TERM "$1" 2>/dev/null || true
+}
+
+# "$@", stopped once node.sh's caller exits (a dropped SSH session would leave it running)
+run_attached() {
+  local watch rc=0 pid
+  watch="$(ps -o ppid= -p "$PPID" 2>/dev/null | tr -d ' ')"
+  "$@" & pid=$!
+  trap 'kill_tree "$pid"; exit 130' INT TERM HUP
+  while kill -0 "$pid" 2>/dev/null; do
+    if [[ -n "$watch" && "$watch" != 1 ]] && ! kill -0 "$watch" 2>/dev/null; then
+      kill_tree "$pid"; wait "$pid" 2>/dev/null || true
+      trap - INT TERM HUP
+      return 129
+    fi
+    sleep 2 & wait $! || true
+  done
+  wait "$pid" || rc=$?
+  trap - INT TERM HUP
+  return "$rc"
+}
+
 pull_one() {
   local id="$1" repo="${CAT_REPO[$1]}" dest="${VLLM_MODELS_ROOT}/${CAT_DIR[$1]}"
   hdr "$id → $repo"
   echo "  dest: $dest"
+  # One download per model directory; a concurrent one waits
+  mkdir -p "$dest"
+  local lock_fd
+  exec {lock_fd}>"$dest/.kloudllm-download.lock"
+  if ! flock -n "$lock_fd"; then
+    echo "  · another download of ${id} is running on this node — waiting for it" >&2
+    flock "$lock_fd"
+  fi
+  local rc=0
+  pull_locked "$id" "$repo" "$dest" || rc=$?
+  exec {lock_fd}>&-
+  return "$rc"
+}
+
+pull_locked() {  # $1=id $2=repo $3=dest, under the model's lock
+  local id="$1" repo="$2" dest="$3"
   if [[ ! -f "$dest/$PARTIAL_MARKER" ]] && weights_complete "$dest"; then
     touch "$dest/$OWN_MARKER" 2>/dev/null || true
     ok "already downloaded ($(du -sh "$dest" | cut -f1)) — delete the directory to re-download"
     return 0
   fi
-  mkdir -p "$dest" && touch "$dest/$PARTIAL_MARKER"
+  touch "$dest/$PARTIAL_MARKER"
   local excludes=(--exclude "*.msgpack" --exclude "*.h5" --exclude "*.ot" --exclude "*.tflite"
                   --exclude "*.pth" --exclude "*.gguf" --exclude "ggml*" --exclude "coreml/*"
                   --exclude "openvino/*" --exclude "onnx/*")
@@ -250,10 +292,12 @@ pull_one() {
     *)            excludes+=(--exclude "*fp32*") ;;
   esac
   # hf_xet: Xet-backed repos refuse plain HTTP
+  local rc=0
   HF_TOKEN="$(env_get HF_TOKEN)" HF_HUB_DOWNLOAD_TIMEOUT=180 \
-    uv tool run --from "huggingface_hub[hf_xet]" hf download \
-      "$repo" --local-dir "$dest" --max-workers 4 "${excludes[@]}" \
-    || { err "download failed: $repo — re-run to resume"; return 1; }
+    run_attached uv tool run --from "huggingface_hub[hf_xet]" hf download \
+      "$repo" --local-dir "$dest" --max-workers 4 "${excludes[@]}" || rc=$?
+  (( rc != 129 )) || { err "caller gone — download of $repo stopped; re-run to resume"; return 1; }
+  (( rc == 0 )) || { err "download failed: $repo — re-run to resume"; return 1; }
   # .bin kept only when no safetensors
   if compgen -G "$dest/*.safetensors" >/dev/null; then
     rm -f "$dest"/*.bin "$dest"/*.bin.index.json 2>/dev/null || true

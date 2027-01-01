@@ -10,17 +10,24 @@ git pull
 ```
 
 - Resyncs every node's checkout, rebuilds the vLLM image on the repo's base
-  image, completes the weights, applies the nodes, then runs `up`.
-- Nodes follow the repo's vLLM and vllm-omni versions. To pin one:
-  `setup.sh nodes install --image <tag> --node <n>` (`--omni-image` for
-  vllm-omni), then `setup.sh nodes apply --node <n>`; `--unpin` follows the
-  repo again.
+  image, completes the weights, applies the nodes, then runs `setup.sh up`.
+- Nodes follow the repo's vLLM and vllm-omni versions. To pin one, see
+  [pinning an image](#pinning-an-image).
 - `setup.sh nodes prune` lists the weights a node no longer runs (models
   dropped from `models.yaml` included) and superseded vLLM images; `-y`
   deletes them. Weights `setup.sh` did not download are only listed.
   A `models_root` shared between nodes (NFS) holds other nodes' weights too:
   do not prune it.
 - `upgrade --build` builds the stack's images from the working tree.
+
+### Pinning an image
+
+```bash
+./scripts/setup.sh nodes install --image <tag> --node <n>   # --omni-image <tag> for vllm-omni
+./scripts/setup.sh nodes apply --node <n>
+```
+
+`nodes install --unpin --node <n>` follows the repo again.
 
 ## Changing a deployed model
 
@@ -54,8 +61,14 @@ Edit its entry in `nodes.yaml` ([fields](models.md#nodesyaml)):
 
 Stops its models and gpu-exporter, removes its firewall rules, drops it from
 `nodes.yaml`; a `hold` node is only dropped. Left on the machine: images,
-weights (`models_root`), the checkout (`remote_dir`) and its `.env`;
-`setup.sh nodes prune --node 11 -y` first deletes the weights and images.
+weights (`models_root`), the checkout (`remote_dir`) and its `.env`.
+
+To delete the weights and images too, prune before removing:
+
+```bash
+./scripts/setup.sh nodes prune --node 11 -y
+./scripts/setup.sh nodes remove 11
+```
 
 ## Backup
 
@@ -80,9 +93,13 @@ docker exec -i kloudllm-litellm-db psql -q -U "$U" -d litellm < litellm.sql
 ./scripts/setup.sh up
 ```
 
-On another machine, the GPU nodes know only the old orchestrator: log in to
-each once (`ssh-copy-id <user@host>`), then `setup.sh nodes firewall` (with
-`--allow <ip>` if the nodes were added with it).
+On another machine, the GPU nodes know only the old orchestrator. Log in to
+each once, then set the firewall again:
+
+```bash
+ssh-copy-id <user@host>                # once per node
+./scripts/setup.sh nodes firewall      # add --allow <ip> if the nodes were added with it
+```
 
 ## Rotating secrets
 

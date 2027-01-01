@@ -80,6 +80,9 @@ def probed_capacity(node: Node) -> tuple[Optional[Capacity], str]:
     """(capacity, error) of a node read over SSH."""
     probe = inventory.probe_node(node.id, node.host, models_root=node.models_root)
     if not probe.alive:
+        faults = [e for e in probe.raw_errors if e.startswith(inventory.GPU_RESET)]
+        if faults:
+            return None, "; ".join(faults)
         return None, "no answer: " + ("; ".join(probe.raw_errors) or "ssh failed")
     spec: NodeSpec = probe.spec
     count = max(1, spec.gpu_count)

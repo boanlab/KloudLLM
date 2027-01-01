@@ -174,8 +174,14 @@ applying.
 
 1. An entry in `kloudllm/models.yaml`: `id`, `hf_repo`, a free `port`,
    `runner`, `args` (vllm-omni also `weight`).
-2. `./scripts/setup.sh deploy <id> --dry-run` for the calculated fit, then
-   `deploy <id>`; a measured run: [live check](gpu-memory.md#the-live-check).
+2. Check the calculated fit, then deploy:
+
+   ```bash
+   ./scripts/setup.sh deploy <id> --dry-run
+   ./scripts/setup.sh deploy <id>
+   ```
+
+   For a measured run: [live check](gpu-memory.md#the-live-check).
 
 ## What LiteLLM registers
 
@@ -216,8 +222,11 @@ One deployment per server under `local/<id>`, with
   run: usage and cost are logged, prompts and responses are not.
 
 LiteLLM reads its config only at start. `setup.sh` restarts it when the file
-changed; after a manual `gen-litellm-config.sh`, `docker compose restart
-litellm`.
+changed; after running `gen-litellm-config.sh` by hand, restart it yourself:
+
+```bash
+docker compose restart litellm
+```
 
 ## OpenRouter
 

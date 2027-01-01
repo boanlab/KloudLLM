@@ -17,6 +17,14 @@ curl -sf -H "Authorization: Bearer $KEY" http://localhost:8080/v1/models \
 pooling and transcription, 600 s for `qwen3.8-27b`, 1500 s for
 `qwen3.8-flash`, 300 s otherwise.
 
+## setup.sh up stops
+
+| Message | Fix |
+|---|---|
+| `cannot use the docker socket` | Join the `docker` group, log out and in (or `newgrp docker`), rerun |
+| `docker daemon not reachable` | `sudo systemctl start docker`, rerun |
+| `docker compose v2 is required` | Install the Compose v2 plugin |
+
 ## nodes add or deploy stops
 
 | Message | Fix |
@@ -30,6 +38,7 @@ pooling and transcription, 600 s for `qwen3.8-27b`, 1500 s for
 | `<model> on <node>: applied again` | Deployed; `--node <other>` adds a copy |
 | `download failed on <node>` | Rerun `deploy`; the download resumes |
 | `<node>: not started` | Fix the cause above, rerun the same `deploy` |
+| `the stack is not running` | Deployed, not served: `./scripts/setup.sh up` |
 | `firewall --allow <orchestrator IPv4>` | IPv6 SSH: rerun with `--allow <IPv4>` |
 
 ## nodes check says it does not fit
@@ -41,6 +50,7 @@ pooling and transcription, 600 s for `qwen3.8-27b`, 1500 s for
 | `✗ needs a gb10 or pro6000 card` | The model's `gpu_classes` exclude this card |
 | `✗ max_len N is above the native M` | Lower `max_len` |
 | `✗ no answer: unreachable over SSH` | Fix SSH; `check --offline` works meanwhile |
+| `✗ GPU reset required: card N ...` | The driver took the card out of service after an Xid (`dmesg \| grep Xid`); reboot the node. `deploy` and `apply` skip it until then |
 | `✗ ... holds ...` / `vLLM would not start` | Raise `gpu_util` or lower `max_len` |
 | `· gpu_util ...` / `fewer concurrent sequences` | Fits, with less KV than `concurrent_sessions` needs |
 

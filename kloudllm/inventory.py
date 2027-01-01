@@ -133,6 +133,28 @@ def _probe_gpu_class(host: str) -> str:
     return _classify_gpu_name(out or "")
 
 
+#: Error marker for a card the driver has taken out of service
+GPU_RESET = "GPU reset required"
+
+#: gpu_recovery_action values that mean the card works
+_RECOVERY_OK = {"none", "n/a", "[n/a]", "[not supported]", ""}
+
+
+def _probe_gpu_recovery(host: str) -> list[str]:
+    """GPU_RESET errors for cards the driver wants reset (after an Xid); [] if unknown."""
+    rc, out, _ = _ssh(host, "nvidia-smi --query-gpu=index,gpu_recovery_action "
+                            "--format=csv,noheader 2>/dev/null")
+    if rc != 0:
+        return []  # older driver: field unsupported
+    faults = []
+    for line in out.splitlines():
+        index, _, action = (p.strip() for p in line.partition(","))
+        if action.lower() not in _RECOVERY_OK:
+            faults.append(f"{GPU_RESET}: card {index} recovery action '{action}' "
+                          "(nvidia-smi -q, dmesg | grep Xid) — reboot the node")
+    return faults
+
+
 def _probe_arch(host: str) -> str:
     """"amd64" | "arm64" | "" on probe failure."""
     rc, out, _ = _ssh(host, "uname -m")
@@ -213,6 +235,11 @@ def _probe_node_once(node_id: str, host: str, *, models_root: Optional[str] = No
     alive = listed is not None and total_vram > 0
     if listed is not None and not total_vram:
         errors.append("GPU memory could not be read")
+    # A faulted card fails every CUDA context: no instance would start
+    faults = _probe_gpu_recovery(host)
+    if faults:
+        errors[:0] = faults
+        alive = False
 
     usable = max(0, total_vram - _UNIFIED_RESERVE_BYTES) if unified and total_vram else None
     if card_sizes and len(set(card_sizes)) > 1:
