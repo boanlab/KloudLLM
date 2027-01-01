@@ -16,9 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CATALOG = catalog.load(ROOT / "kloudllm" / "models.yaml")
 
 
-def _meta(model_id: str, **kw) -> ModelMetadata:
-    base = dict(model_id=model_id, n_layers=16, n_kv_heads=4, head_dim=128,
-                weight_dtype=Dtype.BF16, weight_bytes=20 * GB, native_ctx=262144)
+def _meta(**kw) -> ModelMetadata:
+    base = dict(n_layers=16, n_kv_heads=4, head_dim=128, weight_bytes=20 * GB, native_ctx=262144)
     base.update(kw)
     return ModelMetadata(**base)
 
@@ -38,7 +37,7 @@ def _fit(node: nodes.Node, **weights: int) -> fit.NodeFit:
         if spec.is_omni:
             bound[spec.id] = fit.bind(spec, node, capacity, remote=False)
         else:
-            bound[spec.id] = spec.bind(_meta(spec.hf_repo, weight_bytes=weights.get(spec.id, 2 * GB)))
+            bound[spec.id] = spec.bind(_meta(weight_bytes=weights.get(spec.id, 2 * GB)))
     return fit.evaluate(node, capacity, bound, {})
 
 
@@ -136,7 +135,7 @@ def test_declared_shares_that_fit_pass(tmp_path):
         """).nodes[0]
     result = _fit(node, **{"qwen3.8-27b": 30 * GB})
     assert result.ok, (result.problems, [r.problems for r in result.rows])
-    assert result.gpu_utils() == {"qwen3.8-27b": 0.6, "bge-m3": 0.05}
+    assert {r.instance.name: r.gpu_util for r in result.rows} == {"qwen3.8-27b": 0.6, "bge-m3": 0.05}
     assert result.card_use[0] == sum(r.charge for r in result.rows)
 
 
@@ -199,7 +198,7 @@ def test_without_a_share_the_estimate_is_rendered(tmp_path):
     assert spec.util_for("gb10") is not None and spec.util_for("pro6000") is None
     result = _fit(node)  # catalogue share is GB10-only
     assert result.rows[0].gpu_util == result.rows[0].suggested
-    need = sizing.per_card_need(spec.bind(_meta(spec.hf_repo, weight_bytes=2 * GB)),
+    need = sizing.per_card_need(spec.bind(_meta(weight_bytes=2 * GB)),
                                 max_len=4096, sessions=1, tp=1, card_bytes=96 * GB)
     assert result.rows[0].suggested == sizing.gpu_util_for(need, 96 * GB)
 
@@ -233,7 +232,7 @@ def test_image_models_are_charged_their_weight_on_their_own_card(tmp_path):
     assert result.ok
     spec = CATALOG["qwen-image-2512"]
     assert result.card_use[0] == spec.weight_override + spec.activation_override
-    assert result.gpu_utils() == {}
+    assert all(r.gpu_util is None for r in result.rows)
 
 
 def test_offline_needs_the_declared_card_memory(tmp_path):
@@ -415,7 +414,7 @@ def test_a_card_the_probe_cannot_name_keeps_the_declared_class(tmp_path, monkeyp
     from kloudllm import inventory
     from kloudllm.types import NodeSpec
     node = dataclasses.replace(nodes.load(ROOT / "nodes.example.yaml", CATALOG).nodes[0], gpu_class=declared)
-    spec = NodeSpec(node_id=node.id, hostname=node.host, gpu_class=probed, total_vram_bytes=96 * GB)
+    spec = NodeSpec(gpu_class=probed, total_vram_bytes=96 * GB)
     monkeypatch.setattr(inventory, "probe_node",
                         lambda *a, **k: inventory.NodeProbe(spec=spec, alive=True))
     capacity, _ = fit.probed_capacity(node)
@@ -459,7 +458,7 @@ def test_missing_weights_are_a_note_before_the_download_and_a_failure_for_apply(
     capacity, _ = fit.declared_capacity(node)
     capacity = replace(capacity, checkpoints=frozenset())
     spec = CATALOG["bge-m3"]
-    bound = {spec.id: spec.bind(_meta(spec.hf_repo, weight_bytes=2 * GB))}
+    bound = {spec.id: spec.bind(_meta(weight_bytes=2 * GB))}
     plan = fit.evaluate(node, capacity, bound, {}, weights_required=False)
     assert plan.ok and any("not downloaded yet" in n for n in plan.rows[0].notes)
     assert not fit.evaluate(node, capacity, bound, {}).ok

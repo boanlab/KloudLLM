@@ -193,12 +193,12 @@ def _probe_card_sizes(host: str) -> tuple[tuple[int, ...], bool]:
     return (), False
 
 
-def probe_node(node_id: str, host: str, *, models_root: Optional[str] = None) -> NodeProbe:
+def probe_node(host: str, *, models_root: Optional[str] = None) -> NodeProbe:
     """Node probe, repeated once if it answers but looks dead."""
-    probe = _probe_node_once(node_id, host, models_root=models_root)
+    probe = _probe_node_once(host, models_root=models_root)
     # SSH failures already retried in _ssh
     if not probe.alive and UNREACHABLE not in probe.raw_errors:
-        probe = _probe_node_once(node_id, host, models_root=models_root)
+        probe = _probe_node_once(host, models_root=models_root)
     return probe
 
 
@@ -206,13 +206,12 @@ def probe_node(node_id: str, host: str, *, models_root: Optional[str] = None) ->
 UNREACHABLE = "unreachable over SSH"
 
 
-def _probe_node_once(node_id: str, host: str, *, models_root: Optional[str] = None) -> NodeProbe:
+def _probe_node_once(host: str, *, models_root: Optional[str] = None) -> NodeProbe:
     # Connection test first: one timeout per dead node
     rc, _, err = _ssh(host, "true", attempts=2)
     if rc == SSH_FAILED or rc == 124:
         detail = (err or "").strip().splitlines()[-1:] or [""]
-        return NodeProbe(spec=NodeSpec(node_id=node_id, hostname=host, gpu_class="unknown",
-                                       total_vram_bytes=0),
+        return NodeProbe(spec=NodeSpec(gpu_class="unknown", total_vram_bytes=0),
                          alive=False, raw_errors=(UNREACHABLE, *filter(None, detail)))
     errors: list[str] = []
     listed = _probe_running_containers(host)
@@ -255,8 +254,6 @@ def _probe_node_once(node_id: str, host: str, *, models_root: Optional[str] = No
     foreign_by_card = tuple(by_card.get(i, 0) for i in range(max(1, gpu_count)))
 
     spec = NodeSpec(
-        node_id=node_id,
-        hostname=host,
         gpu_class=gpu_class,
         total_vram_bytes=total_vram,
         usable_vram_bytes=usable,

@@ -146,14 +146,13 @@ to the orchestrator's: set or clear them there, not on the node. A changed
 | `VLLM_BASE_IMAGE` | empty: `v0.36.0` | Upstream; `install --image` pins |
 | `VLLM_BASE_DIGEST` | empty | Its digest, recorded by `install` |
 | `VLLM_OMNI_IMAGE` | empty: `v0.30.0` | vllm-omni; `--omni-image` pins |
-| `VLLM_IMAGE_PINNED` | empty | `1`: set by `install --image` |
-| `VLLM_OMNI_PINNED` | empty | `1`: set by `--omni-image` |
 | `NODE_API_KEY` | empty | Written by the orchestrator's `apply` |
 | `GPU_EXPORTER_PORT` | `9835` | |
 
-Pin through `setup.sh nodes install --image <tag>` (or `--omni-image`), not
-by hand: an image without its `*_PINNED` mark is dropped at the next install.
-`--unpin` follows the repo again ([upgrading](operations.md#upgrading)).
+A set `VLLM_BASE_IMAGE` or `VLLM_OMNI_IMAGE` is a pin: upgrades keep it.
+Set them with `setup.sh nodes install --image <tag>` (or `--omni-image`);
+`--unpin` clears both and follows the repo again
+([pinning an image](operations.md#pinning-an-image)).
 
 ## 7. Shell-only variables
 

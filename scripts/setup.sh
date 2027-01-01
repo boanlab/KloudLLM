@@ -28,12 +28,18 @@
 #     remove <n> [-y]       stop its models, exporter and firewall; drop it
 #     status | logs --node <n> [name]
 #                           containers, health, cards / one node's logs
-#     check [--node <n>] [--live]
-#                           do nodes.yaml's models fit (python3 -m kloudllm check)
+#     check [--node <n>] [--offline] [--live [--on <n>] [--timeout <s>] [--no-request] [--keep] [--force]]
+#                           do nodes.yaml's models fit (python3 -m kloudllm check);
+#                           --offline: no SSH, capacity from nodes.yaml's gpu/cards/card_memory;
+#                           --live: start the instances, measure, remove them
+#                           (--on <n>: on that node instead, with --node)
 #     apply [--node <n>]    bring nodes to nodes.yaml after a hand edit
-#     install | download [--node <n>] [...]
-#                           images / weights alone (node.sh install, download);
-#                           install --image <tag> pins vLLM, --unpin follows the repo
+#     install [--node <n>] [--image <tag> | --unpin] [...]
+#                           images alone (node.sh install); --image pins vLLM,
+#                           --unpin follows the repo
+#     download [--node <n>] [<id>...]
+#                           weights alone (node.sh download): the given models,
+#                           else each node's models in nodes.yaml
 #     prune [--node <n>] [-y]
 #                           weights not in nodes.yaml, superseded vLLM images;
 #                           listed, -y deletes
@@ -384,7 +390,7 @@ if ! command -v nvidia-ctk >/dev/null; then
 fi
 '
 
-# Remote: one block, parsed whole before it runs, so no step reads the rest as input
+# Remote: one block, parsed whole before it runs, so no step reads the script as input
 node_prereqs() {  # $1=host
   if is_local_host "$1"; then bash -c "$NODE_PREREQS"
   else ssh "${SSH_OPTS[@]}" "$1" bash -s <<<"{ ${NODE_PREREQS}
@@ -588,7 +594,7 @@ role_nodes() {
       [[ -n "$NODE_FILTER" ]] || { err "nodes logs follows one node: give --node"; return 2; }
       run_on_nodes fixed logs "${rest[@]}" ;;
     exporter) run_on_nodes fixed exporter "${rest[@]}" ;;
-    check|render|endpoints|list|catalog) kloudllm_py "$cmd" "$@" ;;
+    check) kloudllm_py check "$@" ;;
     apply)
       [[ "${YES:-0}" == 1 ]] && set -- "$@" -y
       # rc 3: partial apply
@@ -622,22 +628,11 @@ role_upgrade() {
   step_env_check
   step_env_validate
   if have_nodes; then
-    # A local node listed before it lived in this checkout moves into it
-    local id host dir
-    while IFS=$'\t' read -r id host dir _; do
-      if is_local_host "$host" && [[ "$dir" != "$PROJECT_DIR" ]]; then
-        if kloudllm_py add-node "$host" --remote-dir "$PROJECT_DIR" >/dev/null; then
-          ok "${id}: node files now in ${PROJECT_DIR} (${dir} can be removed)"
-        else
-          warn "${id}: could not move to ${PROJECT_DIR} — nodes add ${host}"
-        fi
-      fi
-    done < <(kloudllm_py list)
     role_nodes install || warn "installation failed on some nodes"
     role_nodes download || warn "download failed on some nodes"
     kloudllm_py apply -y || warn "apply failed — using the endpoints already in .env"
-    # Firewall rules in their current form, for the address each node already allows
-    local hold extra
+    # Firewall rules rewritten for the address each node already allows
+    local id host hold extra
     while IFS=$'\t' read -r id host _ _ hold _; do
       [[ "$hold" == 1 ]] && continue
       extra=(); is_local_host "$host" && extra=(--gateway-port "$GATEWAY_PORT")

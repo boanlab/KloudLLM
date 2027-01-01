@@ -53,7 +53,7 @@ def read_server(text: str | None) -> Server:
             server.running += value
         elif name == "vllm:num_requests_waiting":
             server.waiting += value
-        elif name in ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"):
+        elif name == "vllm:kv_cache_usage_perc":
             server.kv = max(server.kv or 0.0, value)
     return server
 
@@ -98,8 +98,8 @@ def read_gpus(text: str) -> tuple[list[dict], dict]:
     }
     for name, labels, value in samples(text):
         if name in names:
-            key = labels.get("gpu") or labels.get("index") or labels.get("uuid") or "0"
-            row = gpus.setdefault(key, {"gpu": key, "name": labels.get("name") or labels.get("model")})
+            key = labels.get("gpu") or "0"
+            row = gpus.setdefault(key, {"gpu": key, "name": labels.get("name")})
             row[names[name]] = value
         elif name == "kloudllm_node_memory_total_bytes":
             node["mem_total"] = value

@@ -66,7 +66,8 @@ Tests need no GPU or Docker; they use synthetic inputs and a fake `curl`.
 
 ## Conventions
 
-- **Comments**: the current fact, briefly. No history or work log.
+- **Comments**: the current fact as a short noun phrase. No history, work
+  log or restatement of the code.
 - **Measured values** are labelled as measured; model-card figures are
   estimates.
 - **Prices**: declared figures in `scripts/lib.sh` are the fallback for the

@@ -45,12 +45,12 @@ NODE_COMPOSE="${PROJECT_DIR}/compose.node.yml"
 NODE_PROJECT=kloudllm-node
 EXPORTER_COMPOSE="${PROJECT_DIR}/docker-compose.gpu-exporter.yml"
 VLLM_IMAGE_LOCAL="kloudllm-vllm:local"
-# One definition, in the compose renderer
+# Defined once, in kloudllm/compose.py
 OMNI_IMAGE_DEFAULT="$(sed -n 's/^OMNI_IMAGE = "\${VLLM_OMNI_IMAGE:-\(.*\)}"$/\1/p' "${PROJECT_DIR}/kloudllm/compose.py")"
 
 usage() { sed -n '2,/^[^#]/p' "$0" | sed -n 's/^# \{0,1\}//p'; exit "${1:-1}"; }
 
-# Keys removed from the node's .env
+# Key removal from the node's .env
 env_del() {
   [[ -f "$ENV_FILE" ]] || return 0
   local k; for k in "$@"; do sed -i "/^${k}=/d" "$ENV_FILE"; done
@@ -81,7 +81,7 @@ load_catalog() {
   done <<<"$rows"
 }
 
-# Unfinished-download marker; a finished download keeps OWN_MARKER (prune's proof)
+# Download in progress; download complete (prune's proof of ownership)
 PARTIAL_MARKER=".kloudllm-downloading"
 OWN_MARKER=".kloudllm-weights"
 
@@ -147,14 +147,10 @@ cmd_install() {
     exit 1
   fi
 
-  # Images follow the repo unless pinned with --image / --omni-image; a value
-  # recorded without the pin mark (older installs) is dropped
-  if (( unpin )) || [[ -z "$image" && "$(env_get VLLM_IMAGE_PINNED)" != 1 ]]; then
+  # Images follow the repo unless pinned with --image / --omni-image
+  if (( unpin )); then
     [[ -n "$(env_get VLLM_BASE_IMAGE)" ]] && info "VLLM_BASE_IMAGE $(env_get VLLM_BASE_IMAGE) unpinned"
-    env_del VLLM_BASE_IMAGE VLLM_IMAGE_PINNED
-  fi
-  if (( unpin )) || [[ -z "$omni_image" && "$(env_get VLLM_OMNI_PINNED)" != 1 ]]; then
-    env_del VLLM_OMNI_IMAGE VLLM_OMNI_PINNED
+    env_del VLLM_BASE_IMAGE VLLM_OMNI_IMAGE
   fi
 
   hdr "2. vLLM image"
@@ -179,8 +175,8 @@ cmd_install() {
   else
     env_set VLLM_IMAGE "$VLLM_IMAGE_LOCAL"
   fi
-  # Recorded only when chosen: otherwise the repo's default, which upgrades move
-  if [[ -n "$image" ]]; then env_set VLLM_BASE_IMAGE "$image"; env_set VLLM_IMAGE_PINNED 1; fi
+  # Recorded only with --image; otherwise the repo default, moved by upgrades
+  [[ -n "$image" ]] && env_set VLLM_BASE_IMAGE "$image"
   [[ -n "$digest" ]] && env_set VLLM_BASE_DIGEST "$digest"
   # Driver vs image CUDA check
   local cuda_err
@@ -199,7 +195,7 @@ cmd_install() {
     if (( reinstall )) || ! docker image inspect "$oimg" &>/dev/null; then
       docker pull "$oimg"
     fi
-    if [[ -n "$omni_image" ]]; then env_set VLLM_OMNI_IMAGE "$omni_image"; env_set VLLM_OMNI_PINNED 1; fi
+    [[ -n "$omni_image" ]] && env_set VLLM_OMNI_IMAGE "$omni_image"
     ok "$oimg"
   fi
 
@@ -361,7 +357,7 @@ cmd_prune() {
     d="${VLLM_MODELS_ROOT}/${CAT_DIR[$id]}"
     [[ -d "$d" ]] && dirs+=("$d")
   done
-  # Directories of models no longer in models.yaml: deleted only when this script downloaded them
+  # Directories outside models.yaml: deleted only with a KloudLLM marker
   for d in "$VLLM_MODELS_ROOT"/*/; do
     d="${d%/}"
     [[ -d "$d" && -z "${known[${d##*/}]:-}" ]] || continue
@@ -422,8 +418,7 @@ cmd_status() {
   printf "  %-32s %s\n" gpu-exporter "$(docker inspect kloudllm-gpu-exporter --format '{{.State.Status}}' 2>/dev/null || echo missing)"
 }
 
-# DOCKER-USER rules, tagged "kloudllm", re-inserted in order: RETURN rules above the DROP;
-# the untagged rules of earlier versions are removed too
+# DOCKER-USER rules, tagged "kloudllm", re-inserted in order: RETURN rules above the DROP
 cmd_firewall() {
   local allow="" ports="8000:19999" gateway="" remove=0 refresh=0
   while [[ $# -gt 0 ]]; do
@@ -440,7 +435,7 @@ cmd_firewall() {
   sudo -n iptables -nL DOCKER-USER &>/dev/null \
     || { err "no DOCKER-USER chain (Docker running?) or no passwordless sudo"; exit 1; }
   if (( refresh )); then
-    # Rules re-applied in the current form, from the address they already allow
+    # Address the existing DROP rule allows
     allow="$(sudo -n iptables -S DOCKER-USER | sed -nE 's/.*! -s ([0-9.]+)\/32 .*--ctorigdstport [0-9]+:[0-9]+ .*-j DROP.*/\1/p' | head -1)"
     [[ -n "$allow" ]] || { info "no KloudLLM firewall rules here — left as is"; return 0; }
   fi
@@ -456,8 +451,7 @@ cmd_firewall() {
     [[ -n "$rule_line" ]] || continue
     read -r -a rule <<<"${rule_line#-A DOCKER-USER }"
     sudo -n iptables -D DOCKER-USER "${rule[@]}"
-  done < <(sudo -n iptables -S DOCKER-USER \
-    | grep -E -- '--comment kloudllm|^-A DOCKER-USER ! -s [0-9.]+/32 -p tcp -m conntrack --ctorigdstport [0-9]+:[0-9]+ --ctdir ORIGINAL -j DROP$|^-A DOCKER-USER -p tcp -m conntrack --ctorigdstport [0-9]+ --ctdir ORIGINAL -j RETURN$|^-A DOCKER-USER -s 172\.16\.0\.0/12 -j RETURN$' || true)
+  done < <(sudo -n iptables -S DOCKER-USER | grep -F -- '--comment kloudllm' || true)
   if (( remove )); then
     ok "KloudLLM firewall rules removed"
   else
@@ -476,8 +470,6 @@ cmd_firewall() {
     ok "ports ${ports} reachable from ${allow} only${gateway:+ (gateway :${gateway} open)}"
   fi
   [[ -n "${KLOUDLLM_FIREWALL_BOOT:-}" ]] && return 0
-  # Earlier installs saved rules with netfilter-persistent: saved again, so they stay gone
-  if command -v netfilter-persistent &>/dev/null; then sudo -n netfilter-persistent save >/dev/null 2>&1 || true; fi
   # Re-applied after Docker at every boot
   local unit=/etc/systemd/system/kloudllm-firewall.service
   if ! command -v systemctl &>/dev/null; then

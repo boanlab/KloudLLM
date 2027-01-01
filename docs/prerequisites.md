@@ -51,7 +51,8 @@ stops with a note to log in again.
 | NVIDIA GPU | GB10, RTX 5090, RTX PRO 5000/6000 Blackwell |
 | NVIDIA driver | R580+ (CUDA 13 image) |
 
-- Other cards are `unsupported`; `node.sh install` warns.
+- Other cards: `node.sh install` warns that they are outside the supported
+  list.
 - Models with `gpu_classes` (e.g. `qwen3.8-flash`: GB10 or RTX PRO 6000) fail
   the dry-run elsewhere. What fits: [GPU memory](gpu-memory.md#per-card-class).
 - `node.sh install` checks GPU passthrough and CUDA in the built image.

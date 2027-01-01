@@ -27,14 +27,14 @@ def _fake_ssh(recovery: str):
 @pytest.mark.parametrize("recovery", ["0, None\n", "0, [N/A]\n", ""])
 def test_healthy_card_is_alive(monkeypatch, recovery):
     monkeypatch.setattr(inventory, "_ssh", _fake_ssh(recovery))
-    probe = inventory.probe_node("254", "ops@10.0.0.254")
+    probe = inventory.probe_node("ops@10.0.0.254")
     assert probe.alive
     assert not any(e.startswith(inventory.GPU_RESET) for e in probe.raw_errors)
 
 
 def test_card_needing_reset_is_skipped(monkeypatch):
     monkeypatch.setattr(inventory, "_ssh", _fake_ssh("0, Reset\n"))
-    probe = inventory.probe_node("254", "ops@10.0.0.254")
+    probe = inventory.probe_node("ops@10.0.0.254")
     assert not probe.alive
     assert probe.raw_errors[0].startswith(inventory.GPU_RESET)
     assert "card 0" in probe.raw_errors[0] and "reboot" in probe.raw_errors[0]
